@@ -1,9 +1,13 @@
 ---
 name: tipar
-description: Run project checks on edits, local reviews, and commits in repositories with tipar.toml. Set up Tipar when asked.
+description: >-
+  Use Tipar when editing code, reviewing local changes, or preparing a commit
+  in a repository with tipar.toml. Tipar matches code patterns and runs
+  project commands on changed paths. When asked to set up Tipar or prevent
+  a recurring mistake, propose tested rules for approval.
 ---
 
-Tipar checks code patterns and runs project commands on changed paths. Review `tipar.toml`, its includes, and the commands before running them. For commits, review the staged config. Stop if you cannot trust the commands.
+Review `tipar.toml`, its includes, and the commands before running them. For commits, review the staged config. Stop if you cannot trust the commands.
 
 Read the diff, nearby code, and relevant project decisions. Ask only if a missing decision would change the fix.
 
