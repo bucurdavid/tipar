@@ -267,16 +267,21 @@ fn check(scope: &Scope, base: Option<&str>, dry_run: bool, json: bool) -> Result
 }
 
 fn print_result(job: &Job<'_>, result: &RuleResult<'_>) {
-    print!("{} {}: ", result.status.label(), result.id);
-    if matches!(job.rule.check, model::Check::Command { project: true, .. }) {
-        print!("project, triggering paths: {}", result.selected);
-    } else {
-        print!("selected paths: {}", result.selected);
-    }
+    print!("{:<7} {}: ", result.status.label(), result.id);
     if let Some(reason) = result.reason {
-        print!(", {reason}");
+        println!("{reason}");
+        return;
     }
-    println!();
+    let paths = if result.selected == 1 {
+        "path"
+    } else {
+        "paths"
+    };
+    if job.invocation.as_ref().is_some_and(|cmd| cmd.project) {
+        println!("project check triggered by {} {paths}", result.selected);
+    } else {
+        println!("{} {paths} selected", result.selected);
+    }
     if result.status == Status::Planned {
         println!("  paths: {}", job.files.join(", "));
         if let Some(cmd) = &job.invocation {

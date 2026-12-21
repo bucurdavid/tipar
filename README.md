@@ -68,8 +68,8 @@ files and invalid patterns fail the check. Findings include the file, line, and 
 
 Use `program` instead of `pattern` to run a command once per matching rule.
 Set `cwd` relative to the root or omit it to run at the root.
-Prefer a command that uses the selected files or directories. Pass them in
-`args` rather than asking Git to find changes again.
+Choose a command that uses the files or directories Tipar passes in `args`.
+Scripts that ask Git for changes again can silently skip files in a temporary checkout.
 Combine paths if two rules use the same command, arguments, and working directory.
 
 Only command rules accept `timeout`. Set it to a positive integer in seconds.
@@ -100,9 +100,10 @@ Included files must be local and cannot include other files.
 
 When upgrading from v0.2, update commands that lack a whole `{files}` or `{dirs}`
 argument. Add one or both if the tool accepts paths. Otherwise, set
-`project = true` if the command should run project-wide. Embedded text such
-as `--input={files}` stays literal. Tipar rejects commands that declare
-both modes or neither, even when no paths match. Run `tipar rules` to validate.
+`project = true` if the command should run project-wide. Pass a flag and
+its input separately, as in `args = ["--input", "{files}"]`. Tipar rejects
+commands that declare both modes or neither, even when no paths match.
+Run `tipar rules` to validate the configuration.
 
 Both `kind = "ast"` and `kind = "command"` still work. Replace the removed
 `eslint`, `tsc`, and `go-vet` kinds with commands for installed tools.

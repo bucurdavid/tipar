@@ -481,7 +481,7 @@ args = ["record.sh", "{files}", "x{dirs}", "{dirs}"]
     assert!(preview.starts_with("Dry run"));
     assert!(
         preview
-            .contains("planned record: selected paths: 3\n  paths: web/-flag.ts, web/src/a b;$.ts")
+            .contains("planned record: 3 paths selected\n  paths: web/-flag.ts, web/src/a b;$.ts")
     );
     assert!(preview.contains("cwd: web\n  sh \"record.sh\" \"./-flag.ts\""));
     let plan = repo.check(&["--dry-run"], 0);
@@ -865,7 +865,12 @@ project = true
     assert_eq!(result["diagnostics"][1]["id"], "blocked");
     assert_eq!(repo.read("log"), "ran\n");
     let text = repo.tipar(&["check"], 2);
-    assert!(text.starts_with("error missing: selected paths: 1\nskipped excluded: selected paths: 0, no matching inputs\nfailed blocked: selected paths: 1\npassed project: project, triggering paths: 2\n"));
+    assert!(text.starts_with(concat!(
+        "error   missing: 1 path selected\n",
+        "skipped excluded: no matching inputs\n",
+        "failed  blocked: 1 path selected\n",
+        "passed  project: project check triggered by 2 paths\n",
+    )));
 }
 
 #[test]
