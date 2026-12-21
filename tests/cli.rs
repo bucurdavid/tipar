@@ -312,17 +312,17 @@ fix = "Fix vet findings"
     repo.git(&["commit", "-m", "baseline"]);
     repo.git(&["rm", "gone/a.go", "kept/a.go"]);
 
-    let staged = ["--plan", "--staged"];
+    let staged = ["--dry-run", "--staged"];
     let args = |flags: &[&str]| repo.check(flags, 0)["jobs"][0]["invocation"]["args"].clone();
     assert_eq!(args(&staged), json!(["vet", "./kept"]));
 
     repo.write("gone/a.go", "package gone\n");
-    assert_eq!(args(&["--plan"]), json!(["vet", "./gone", "./kept"]));
+    assert_eq!(args(&["--dry-run"]), json!(["vet", "./gone", "./kept"]));
     assert_eq!(args(&staged), json!(["vet", "./kept"]));
 }
 
 #[test]
-fn command_plan_groups_files_without_running_the_command() {
+fn dry_run_groups_files_without_running_the_command() {
     let repo = Repo::new();
     repo.write(
         "tipar.toml",
@@ -342,7 +342,10 @@ args = ["record.sh", "{files}"]
     repo.write("web/src/a b;$.ts", "");
     repo.write("other.ts", "");
 
-    let plan = repo.check(&["--plan"], 0);
+    let preview = repo.tipar(&["check", "--dry-run", "--all"], 0);
+    assert!(preview.contains("Scope: all"));
+    assert!(preview.contains("record: web/-flag.ts, web/src/a b;$.ts"));
+    let plan = repo.check(&["--dry-run"], 0);
     assert!(!repo.0.path().join("web/log").exists());
     assert_eq!(plan["diagnostics"], json!([]));
     let jobs = plan["jobs"].as_array().unwrap();
@@ -426,7 +429,7 @@ paths = ["**/*.tsx"]
 fix = "Fix type errors."
 "#,
     );
-    let result = repo.check(&["--plan"], 2);
+    let result = repo.check(&["--dry-run"], 2);
     let error = result["error"].as_str().unwrap();
     assert!(error.contains("sources") && error.contains("views") && error.contains("paths"));
 }

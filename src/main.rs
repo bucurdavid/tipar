@@ -44,9 +44,9 @@ enum Cli {
         /// Check all files instead.
         #[arg(long)]
         all: bool,
-        /// Show which checks would run without running them.
+        /// Preview matching checks, files, and commands without running checks.
         #[arg(long)]
-        plan: bool,
+        dry_run: bool,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -88,7 +88,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
         Cli::Check {
             staged,
             all,
-            plan,
+            dry_run,
             json,
         } => {
             let scope = if staged {
@@ -98,7 +98,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             } else {
                 Scope::Worktree
             };
-            return check(scope, plan, json);
+            return check(scope, dry_run, json);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -112,12 +112,12 @@ struct Diagnostic<'a> {
     finding: Finding,
 }
 
-fn check(scope: Scope, plan: bool, json: bool) -> Result<ExitCode> {
+fn check(scope: Scope, dry_run: bool, json: bool) -> Result<ExitCode> {
     let rules = plan::rules(scope)?;
     let jobs = plan::build(&rules, &git::changes(scope)?, scope)?;
     let mut diagnostics = Vec::new();
     let mut runtime_error = false;
-    if !plan {
+    if !dry_run {
         if scope == Scope::Staged && jobs.iter().any(|job| job.invocation.is_some()) {
             git::require_clean_worktree()?;
         }
@@ -151,7 +151,7 @@ fn check(scope: Scope, plan: bool, json: bool) -> Result<ExitCode> {
             "{}",
             json!({"scope": scope, "jobs": jobs, "diagnostics": diagnostics})
         );
-    } else if plan {
+    } else if dry_run {
         print_plan(scope, &jobs);
     } else if jobs.is_empty() {
         println!("No checks matched.");

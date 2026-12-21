@@ -188,7 +188,7 @@ pub fn run(hook: bool, skill: bool) -> Result<()> {
             println!("Installed {SKILL}.");
         }
     }
-    println!("Review tipar.toml, then run `tipar check --plan` before `tipar check`.");
+    println!("Review tipar.toml, then run `tipar check`.");
     if !hook {
         println!("Run `tipar init --hook` to check staged files before each commit.");
     }
