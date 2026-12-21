@@ -687,8 +687,11 @@ fn invalid_rules_fail_even_without_matches() {
         ("program = 'cmd'\ntimeout = -1", "timeout"),
         ("program = 'cmd'\ntimeout = 1.5", "timeout"),
         ("program = 'cmd'\ntimeout = 4294967296", "timeout"),
-        ("program = 'cmd'\nexclude = ['../outside']", "outside"),
-        ("program = 'cmd'\nexclude = ['[']", "glob"),
+        (
+            "program = 'cmd'\nproject = true\nexclude = ['../outside']",
+            "outside",
+        ),
+        ("program = 'cmd'\nproject = true\nexclude = ['[']", "glob"),
         ("program = 'cmd'\ndependencies = ['.git']", "dependencies"),
         (
             "program = 'cmd'\ndependencies = ['../private']",
@@ -708,6 +711,37 @@ fn invalid_rules_fail_even_without_matches() {
             result["error"].as_str().unwrap().contains(expected),
             "{result}"
         );
+    }
+}
+
+#[test]
+fn invalid_globs_in_later_rules_prevent_partial_lists_and_execution() {
+    let repo = Repo::new();
+    repo.write("input", "");
+    for fields in ["paths = ['[']", "paths = ['absent']\nexclude = ['[']"] {
+        let config = format!(
+            r#"
+[[rules]]
+id = "first"
+paths = ["input"]
+program = "touch"
+args = ["ran"]
+project = true
+
+[[rules]]
+id = "later"
+kind = "forbid"
+{fields}
+"#
+        );
+        repo.write("tipar.toml", &config);
+        for command in ["rules", "check"] {
+            let output = repo.output(TIPAR, &[command], 2);
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains("later: invalid glob"), "{error}");
+        }
+        assert!(!repo.0.path().join("ran").exists());
     }
 }
 
@@ -786,6 +820,39 @@ pattern = "log($$$ARGS)"
         assert_eq!(finding["path"], format!("src/{name}"));
         assert!(finding["fix"].is_null());
     }
+}
+
+#[test]
+fn structural_matches_still_require_syntax_and_allow_patterns_without_literals() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        r#"
+[[rules]]
+id = "calls"
+paths = ["*.ts"]
+pattern = "$FN($$$ARGS)"
+
+[[rules]]
+id = "save"
+paths = ["*.ts"]
+pattern = "$OBJ.save($$$ARGS)"
+"#,
+    );
+    repo.write("a.ts", "read();\n");
+    repo.write("b.ts", "// api.save()\nconst note = 'api.save()';\n");
+    repo.write("c.ts", "api.save(item);\n");
+    let report = repo.check(&[], 1);
+    let hits: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| (hit["id"].as_str().unwrap(), hit["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        hits,
+        [("calls", "a.ts"), ("calls", "c.ts"), ("save", "c.ts")]
+    );
 }
 
 #[test]

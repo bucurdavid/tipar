@@ -28,17 +28,15 @@ fn repo_relative(path: &Path) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
-#[derive(Serialize)]
-#[serde(transparent)]
-pub(crate) struct CompiledRule {
-    rule: Rule,
-    #[serde(skip)]
-    paths: GlobSet,
-    #[serde(skip)]
-    exclude: GlobSet,
+pub(crate) fn list_rules() -> Result<Vec<Rule>> {
+    let rules = load(&Scope::Worktree)?;
+    for rule in &rules {
+        globs(rule)?;
+    }
+    Ok(rules)
 }
 
-pub(crate) fn rules(scope: &Scope) -> Result<Vec<CompiledRule>> {
+pub(crate) fn load(scope: &Scope) -> Result<Vec<Rule>> {
     let Config { include, mut rules } = read(scope, "tipar.toml")?;
     for path in include {
         ensure!(
@@ -53,10 +51,10 @@ pub(crate) fn rules(scope: &Scope) -> Result<Vec<CompiledRule>> {
         rules.extend(config.rules);
     }
 
-    let rules = rules.into_iter().map(compile).collect::<Result<Vec<_>>>()?;
     let mut ids = HashSet::new();
     let mut commands = HashMap::new();
-    for CompiledRule { rule, .. } in &rules {
+    for rule in &mut rules {
+        validate(rule)?;
         let id = &rule.id;
         ensure!(ids.insert(id), "duplicate rule id: {id}");
         if let Check::Command {
@@ -70,12 +68,10 @@ pub(crate) fn rules(scope: &Scope) -> Result<Vec<CompiledRule>> {
     Ok(rules)
 }
 
-fn compile(mut rule: Rule) -> Result<CompiledRule> {
+fn validate(rule: &mut Rule) -> Result<()> {
     let id = &rule.id;
     ensure!(!id.trim().is_empty(), "rule id cannot be blank");
     ensure!(!rule.paths.is_empty(), "{id}: paths cannot be empty");
-    let paths = glob_set(id, &rule.paths)?;
-    let exclude = glob_set(id, &rule.exclude)?;
     if let Some(fix) = &rule.fix {
         ensure!(!fix.trim().is_empty(), "{id}: fix cannot be blank");
     }
@@ -126,11 +122,14 @@ fn compile(mut rule: Rule) -> Result<CompiledRule> {
         }
         ensure!(takes_paths != *project, "{id}: {guidance}");
     }
-    Ok(CompiledRule {
-        rule,
-        paths,
-        exclude,
-    })
+    Ok(())
+}
+
+fn globs(rule: &Rule) -> Result<(GlobSet, GlobSet)> {
+    Ok((
+        glob_set(&rule.id, &rule.paths)?,
+        glob_set(&rule.id, &rule.exclude)?,
+    ))
 }
 
 fn glob_set(id: &str, patterns: &[String]) -> Result<GlobSet> {
@@ -164,18 +163,15 @@ pub(crate) struct Job<'a> {
 }
 
 pub(crate) fn build<'a>(
-    rules: &'a [CompiledRule],
+    rules: &'a [Rule],
     changes: &'a [git::Change],
     scope: &Scope,
 ) -> Result<Vec<Job<'a>>> {
     let mut jobs = Vec::with_capacity(rules.len());
     let mut snapshot = None;
-    for CompiledRule {
-        rule,
-        paths,
-        exclude,
-    } in rules
-    {
+    for rule in rules {
+        // Only this rule needs its compiled matchers. Jobs keep the selected paths.
+        let (paths, exclude) = globs(rule)?;
         let selected = |path: &str| {
             let candidate = Candidate::new(path);
             paths.is_match_candidate(&candidate) && !exclude.is_match_candidate(&candidate)

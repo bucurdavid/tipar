@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow, ensure};
 
-use ast_grep_core::{AstGrep, Language, Pattern};
+use ast_grep_core::matcher::PatternNode;
+use ast_grep_core::{AstGrep, Language, MatchStrictness, Pattern};
 use ast_grep_language::SupportLang;
 
 use crate::git;
@@ -132,6 +133,12 @@ pub(crate) fn builtins(
                 })
                 .as_ref()
                 .map_err(|error| anyhow!("{error:#}"))?;
+            if matches!(matcher.strictness, MatchStrictness::Smart)
+                && let Some(literal) = required_literal(&matcher.node)
+                && !tree.source().contains(literal)
+            {
+                return Ok(());
+            }
             for node in tree.root().find_all(matcher) {
                 let start = node.start_pos();
                 findings.push(Finding {
@@ -156,6 +163,20 @@ pub(crate) fn builtins(
         }
     }
     results
+}
+
+// Smart matching requires the exact text of named terminals. It can skip
+// punctuation after a variadic capture, so unnamed tokens aren't reliable.
+fn required_literal(node: &PatternNode) -> Option<&str> {
+    match node {
+        PatternNode::Terminal {
+            is_named: true,
+            text,
+            ..
+        } => Some(text),
+        PatternNode::Internal { children, .. } => children.iter().find_map(required_literal),
+        _ => None,
+    }
 }
 
 fn compile(pattern: &str, lang: SupportLang) -> Result<Pattern> {

@@ -82,7 +82,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
     match *cli {
         Cli::Init { hook, skill } => init::run(hook, skill)?,
         Cli::Rules { json } => {
-            let rules = plan::rules(&Scope::Worktree)?;
+            let rules = plan::list_rules()?;
             if json {
                 println!("{}", serde_json::to_string(&rules)?);
             } else {
@@ -164,7 +164,7 @@ struct Report<'a> {
 }
 
 fn check(scope: &Scope, base: Option<&str>, dry_run: bool, json: bool) -> Result<ExitCode> {
-    let rules = plan::rules(scope)?;
+    let rules = plan::load(scope)?;
     let changes = git::changes(scope)?;
     let mut jobs = plan::build(&rules, &changes, scope)?;
     if dry_run && !json {
