@@ -20,7 +20,8 @@ const STARTER: &str = r#"# Set paths relative to the Git root and choose a proje
 # id = "check"
 # paths = ["**/*"]
 # program = "your-command"
-# args = ["{files}"] # Use "{dirs}" for directories or omit args to run once without paths.
+# args = ["{files}"] # Use "{dirs}" for directories.
+# For a project-wide command, replace the args line with project = true.
 "#;
 
 fn check_hook_location() -> Result<()> {

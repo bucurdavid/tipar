@@ -37,6 +37,14 @@ program = "biome"
 args = ["check", "{files}"]
 timeout = 30
 fix = "Correct the reported lint and formatting errors."
+
+[[rules]]
+id = "types"
+paths = ["web/**/*.ts", "web/tsconfig.json"]
+cwd = "web"
+program = "tsc"
+args = ["--noEmit"]
+project = true
 ```
 
 `tipar init --hook` installs a local pre-commit hook that runs `tipar check --staged`.
@@ -59,7 +67,9 @@ separate install. The library selects a grammar by file extension. Unsupported
 files and invalid patterns fail the check. Findings include the file, line, and column.
 
 Use `program` instead of `pattern` to run a command once per matching rule.
-Set `cwd` relative to the root or omit it to run at the root. `args` defaults to `[]`.
+Set `cwd` relative to the root or omit it to run at the root.
+Prefer a command that uses the selected files or directories. Pass them in
+`args` rather than asking Git to find changes again.
 Combine paths if two rules use the same command, arguments, and working directory.
 
 Only command rules accept `timeout`. Set it to a positive integer in seconds.
@@ -75,8 +85,11 @@ Both lists are sorted and relative to `cwd`. Matched paths must be under `cwd`
 when you use either argument. `{files}` skips deletions, even alongside `{dirs}`.
 With `{dirs}` alone, a deletion counts only if another matching file remains
 directly in that directory in the selected snapshot. Excluded files don't count.
-Without either argument, even a deletion triggers the command.
 A rename counts as a deletion and an addition.
+
+For a project-wide command, set `project = true` instead of passing either
+path argument. Any matching change, including a deletion, triggers one run.
+Tipar passes only the arguments you specify. You can omit `args` in this mode.
 
 Use `kind = "forbid"` to report matching paths without a command.
 It ignores deletions.
@@ -84,6 +97,12 @@ To share rules, put `include = ["rules/shared.toml"]` before the first `[[rules]
 Included files must be local and cannot include other files.
 
 ### Migrate existing rules
+
+When upgrading from v0.2, update commands that lack a whole `{files}` or `{dirs}`
+argument. Add one or both if the tool accepts paths. Otherwise, set
+`project = true` if the command should run project-wide. Embedded text such
+as `--input={files}` stays literal. Tipar rejects commands that declare
+both modes or neither, even when no paths match. Run `tipar rules` to validate.
 
 Both `kind = "ast"` and `kind = "command"` still work. Replace the removed
 `eslint`, `tsc`, and `go-vet` kinds with commands for installed tools.
@@ -119,8 +138,25 @@ Warnings alone do not block a commit.
   with `<ref>`. It reads the config, includes, and inputs from `HEAD` only.
   The ref and history must exist locally. Tipar never fetches.
 
-In any scope, `--dry-run` previews matching files and commands without running
-checks. Add `--json` for `{scope, jobs, diagnostics}` or `{error}` if the whole check fails.
+In any scope, `--dry-run` previews selected paths, commands, and working
+directories without preparing a checkout or running checks.
+
+### Read results
+
+`tipar check --json` returns `{scope, dry_run, jobs, results, diagnostics}`.
+Configuration and other global errors return `{error}`. Each rule has one
+entry in `results`, in configuration order, with `id`, `selected`, and `status`:
+
+- `passed`: the built-in check found nothing or the command exited with zero.
+- `failed`: a path or pattern matched, or a command exited unsuccessfully.
+- `error`: setup, execution, or workspace verification failed.
+- `skipped`: the rule did not run. Read `reason` for why.
+- `planned`: the preview selected the rule without running it.
+
+`selected` counts triggering paths. A command can ignore its arguments and
+still exit with zero. `jobs` lists selected rules even if execution stopped.
+Project-wide jobs have `invocation.project = true`. Match diagnostics to
+results by `id` for messages, locations, and `fix` guidance.
 
 ### Commands with `--staged` or `--base`
 
@@ -142,6 +178,6 @@ command but does not sandbox commands or undo their changes.
 ### Exit codes
 
 Tipar reports failed commands' stdout and stderr without parsing them.
-Exit code `0` means the checks passed, nothing matched, or the preview succeeded.
-`1` means a pattern match, a forbidden path, or a failed command.
-`2` means invalid configuration or a check that could not run.
+Exit code `2` means a global error or any rule with status `error`.
+Otherwise, any `failed` result gives `1`. All other outcomes give `0`,
+including successful previews, no matches, and no configured rules.

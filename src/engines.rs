@@ -14,6 +14,7 @@ pub(crate) fn prepare(check: &Check, files: &[String]) -> Result<Option<Invocati
     let Check::Command {
         cwd,
         program,
+        project,
         args,
         dependencies,
         timeout,
@@ -45,6 +46,7 @@ pub(crate) fn prepare(check: &Check, files: &[String]) -> Result<Option<Invocati
     Ok(Some(Invocation {
         cwd: cwd.clone(),
         program: program.into(),
+        project: *project,
         args: expanded,
         dependencies: dependencies.clone(),
         timeout: *timeout,

@@ -59,6 +59,7 @@ pub(crate) fn rules(scope: &Scope) -> Result<Vec<Rule>> {
         if let Check::Command {
             cwd,
             program,
+            project,
             args,
             dependencies,
             ..
@@ -81,6 +82,13 @@ pub(crate) fn rules(scope: &Scope) -> Result<Vec<Rule>> {
                     "{id}: dependencies must be directories relative to the repository root: {path:?}"
                 );
             }
+            let takes_paths = args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "{files}" | "{dirs}"));
+            ensure!(
+                takes_paths != *project,
+                "{id}: use {{files}} or {{dirs}} as whole arguments, or set project = true without either argument"
+            );
             if let Some(other) =
                 commands.insert((cwd.as_path(), program.as_str(), args.as_slice()), id)
             {
@@ -171,15 +179,18 @@ pub(crate) fn build<'a>(
             .into_iter()
             .map(|change| change.path.clone())
             .collect();
-        if !files.is_empty() {
-            jobs.push(Job {
-                rule,
-                id: &rule.id,
-                invocation: engines::prepare(&rule.check, &files)
-                    .with_context(|| format!("{}: cannot prepare check", rule.id))?,
-                files,
-            });
-        }
+        let invocation = if files.is_empty() {
+            None
+        } else {
+            engines::prepare(&rule.check, &files)
+                .with_context(|| format!("{}: cannot prepare check", rule.id))?
+        };
+        jobs.push(Job {
+            rule,
+            id: &rule.id,
+            invocation,
+            files,
+        });
     }
     Ok(jobs)
 }

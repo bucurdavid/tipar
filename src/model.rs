@@ -43,6 +43,8 @@ pub(crate) enum Check {
         #[serde(default = "root")]
         cwd: PathBuf,
         program: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        project: bool,
         #[serde(default)]
         args: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -85,6 +87,8 @@ fn default_timeout() -> NonZeroU32 {
 pub(crate) struct Invocation {
     pub cwd: PathBuf,
     pub program: PathBuf,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub project: bool,
     pub args: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<PathBuf>,
