@@ -3,16 +3,18 @@ mod git;
 mod init;
 mod model;
 mod plan;
+mod snapshot;
 
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Parser;
 use serde::Serialize;
 use serde_json::json;
 
 use model::{Finding, Scope};
 use plan::Job;
+use snapshot::Workspace;
 
 #[derive(Parser)]
 #[command(
@@ -30,7 +32,7 @@ enum Cli {
         #[arg(long)]
         skill: bool,
     },
-    /// List the rules in the working tree.
+    /// List working-tree rules, including exclusions and command timeouts.
     Rules {
         /// Print JSON instead of text.
         #[arg(long)]
@@ -38,12 +40,15 @@ enum Cli {
     },
     /// Check changed files in the working tree.
     Check {
-        /// Check the staged snapshot instead.
+        /// Check the Git index. Commands use a temporary checkout if there are unstaged edits.
         #[arg(long, conflicts_with = "all")]
         staged: bool,
         /// Check all files instead.
         #[arg(long)]
         all: bool,
+        /// Check committed changes from the merge base with a local ref to HEAD.
+        #[arg(long, value_name = "ref", conflicts_with_all = ["staged", "all"])]
+        base: Option<String>,
         /// Preview matching checks, files, and commands without running checks.
         #[arg(long)]
         dry_run: bool,
@@ -76,7 +81,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
     match *cli {
         Cli::Init { hook, skill } => init::run(hook, skill)?,
         Cli::Rules { json } => {
-            let rules = plan::rules(Scope::Worktree)?;
+            let rules = plan::rules(&Scope::Worktree)?;
             if json {
                 println!("{}", serde_json::to_string(&rules)?);
             } else {
@@ -88,6 +93,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
         Cli::Check {
             staged,
             all,
+            ref base,
             dry_run,
             json,
         } => {
@@ -95,10 +101,12 @@ fn run(cli: &Cli) -> Result<ExitCode> {
                 Scope::Staged
             } else if all {
                 Scope::All
+            } else if let Some(reference) = base {
+                git::base(reference)?
             } else {
                 Scope::Worktree
             };
-            return check(scope, dry_run, json);
+            return check(&scope, dry_run, json);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -112,44 +120,57 @@ struct Diagnostic<'a> {
     finding: Finding,
 }
 
-fn check(scope: Scope, dry_run: bool, json: bool) -> Result<ExitCode> {
+fn check(scope: &Scope, dry_run: bool, json: bool) -> Result<ExitCode> {
     let rules = plan::rules(scope)?;
     let jobs = plan::build(&rules, &git::changes(scope)?, scope)?;
     let mut diagnostics = Vec::new();
     let mut runtime_error = false;
     if !dry_run {
-        if scope == Scope::Staged && jobs.iter().any(|job| job.invocation.is_some()) {
-            git::require_clean_worktree()?;
-        }
+        let commands: Vec<_> = jobs
+            .iter()
+            .filter_map(|job| job.invocation.as_ref())
+            .collect();
+        let workspace = Workspace::prepare(scope, &commands)?;
         for job in &jobs {
-            let findings =
-                match engines::run(&job.rule.check, &job.files, scope, job.invocation.as_ref()) {
-                    Ok(findings) => findings,
-                    Err(error) => {
-                        runtime_error = true;
-                        vec![Finding {
-                            message: format!("{error:#}"),
-                            ..Finding::default()
-                        }]
-                    }
-                };
-            if scope == Scope::Staged && job.invocation.is_some() {
-                git::require_clean_worktree().with_context(|| {
-                    format!("{} changed the worktree during a staged check", job.rule.id)
-                })?;
-            }
-            diagnostics.extend(findings.into_iter().map(|finding| Diagnostic {
+            let findings = match engines::run(
+                &job.rule.check,
+                &job.files,
+                scope,
+                job.invocation.as_ref(),
+                &workspace,
+            ) {
+                Ok(findings) => findings,
+                Err(error) => {
+                    runtime_error = true;
+                    vec![Finding {
+                        message: format!("{error:#}"),
+                        ..Finding::default()
+                    }]
+                }
+            };
+            let diagnostic = |finding| Diagnostic {
                 id: &job.rule.id,
                 fix: job.rule.fix.as_deref(),
                 finding,
-            }));
+            };
+            diagnostics.extend(findings.into_iter().map(diagnostic));
+            if job.invocation.is_some()
+                && let Err(error) = workspace.verify(scope)
+            {
+                runtime_error = true;
+                diagnostics.push(diagnostic(Finding {
+                    message: format!("{error:#}"),
+                    ..Finding::default()
+                }));
+                break;
+            }
         }
     }
 
     if json {
         println!(
             "{}",
-            json!({"scope": scope, "jobs": jobs, "diagnostics": diagnostics})
+            json!({"scope": scope.label(), "jobs": jobs, "diagnostics": diagnostics})
         );
     } else if dry_run {
         print_plan(scope, &jobs);
@@ -187,15 +208,11 @@ fn print_diagnostic(diagnostic: &Diagnostic<'_>) {
     }
 }
 
-fn print_plan(scope: Scope, jobs: &[Job<'_>]) {
-    println!(
-        "Scope: {}",
-        match scope {
-            Scope::Worktree => "worktree",
-            Scope::Staged => "staged",
-            Scope::All => "all",
-        }
-    );
+fn print_plan(scope: &Scope, jobs: &[Job<'_>]) {
+    println!("Scope: {}", scope.label());
+    if let Scope::Base { head, merge_base } = scope {
+        println!("Changes from merge base {merge_base} to HEAD {head}");
+    }
     if jobs.is_empty() {
         println!("No checks matched.");
     }

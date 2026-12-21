@@ -1,6 +1,5 @@
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::path::Path;
-use std::process::{Command, Output};
 
 use anyhow::{Context, Result, anyhow, ensure};
 
@@ -9,9 +8,17 @@ use ast_grep_language::SupportLang;
 
 use crate::git;
 use crate::model::{Check, Finding, Invocation, Scope};
+use crate::snapshot::Workspace;
 
 pub(crate) fn prepare(check: &Check, files: &[String]) -> Result<Option<Invocation>> {
-    let Check::Command { cwd, program, args } = check else {
+    let Check::Command {
+        cwd,
+        program,
+        args,
+        dependencies,
+        timeout,
+    } = check
+    else {
         return Ok(None);
     };
     let mut expanded = Vec::new();
@@ -39,6 +46,8 @@ pub(crate) fn prepare(check: &Check, files: &[String]) -> Result<Option<Invocati
         cwd: cwd.clone(),
         program: program.into(),
         args: expanded,
+        dependencies: dependencies.clone(),
+        timeout: *timeout,
     }))
 }
 
@@ -64,8 +73,9 @@ fn file_args(cwd: &Path, files: &[String]) -> Result<Vec<String>> {
 pub(crate) fn run(
     check: &Check,
     files: &[String],
-    scope: Scope,
+    scope: &Scope,
     invocation: Option<&Invocation>,
+    workspace: &Workspace,
 ) -> Result<Vec<Finding>> {
     match check {
         Check::Forbid {} => Ok(files
@@ -77,7 +87,9 @@ pub(crate) fn run(
             })
             .collect()),
         Check::Ast { pattern } => scan(pattern, files, scope),
-        Check::Command { .. } => execute(invocation.context("missing command invocation")?),
+        Check::Command { .. } => {
+            execute(workspace, invocation.context("missing command invocation")?)
+        }
     }
 }
 
@@ -100,7 +112,7 @@ fn compile(pattern: &str, lang: SupportLang) -> Result<Pattern> {
     Ok(matcher)
 }
 
-fn scan(pattern: &str, files: &[String], scope: Scope) -> Result<Vec<Finding>> {
+fn scan(pattern: &str, files: &[String], scope: &Scope) -> Result<Vec<Finding>> {
     let mut patterns = HashMap::new();
     let mut findings = Vec::new();
     for path in files {
@@ -128,40 +140,73 @@ fn scan(pattern: &str, files: &[String], scope: Scope) -> Result<Vec<Finding>> {
     Ok(findings)
 }
 
-fn execute(invocation: &Invocation) -> Result<Vec<Finding>> {
-    let cwd = invocation
-        .cwd
-        .canonicalize()
-        .with_context(|| format!("resolve cwd {}", invocation.cwd.display()))?;
-    ensure!(
-        cwd.starts_with(std::env::current_dir()?.canonicalize()?),
-        "cwd {} resolves outside the repository",
-        invocation.cwd.display()
-    );
-    let program = &invocation.program;
-    let output = Command::new(program)
-        .current_dir(&cwd)
-        .args(&invocation.args)
-        .output()
-        .with_context(|| format!("run {} in {}", program.display(), cwd.display()))?;
-    if output.status.success() {
-        Ok(Vec::new())
-    } else {
-        Ok(vec![failure(program, &output)])
-    }
-}
+#[cfg(unix)]
+fn execute(workspace: &Workspace, invocation: &Invocation) -> Result<Vec<Finding>> {
+    use std::io::{Read, Seek};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::Duration;
 
-fn failure(program: &Path, output: &Output) -> Finding {
-    let mut message = format!("{} failed ({})", program.display(), output.status);
-    for stream in [&output.stdout, &output.stderr] {
-        let text = String::from_utf8_lossy(stream);
+    use rustix::io::Errno;
+    use rustix::process::{self, Pid, Signal};
+    use wait_timeout::ChildExt;
+
+    let program = invocation.program.display();
+    let seconds = invocation.timeout.get();
+    // Files avoid pipe backpressure and don't require every descendant to close its handles.
+    let stdout = tempfile::tempfile()?;
+    let stderr = tempfile::tempfile()?;
+    let mut child = workspace
+        .command(invocation)?
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()
+        .with_context(|| format!("run {program} in {}", invocation.cwd.display()))?;
+
+    let group = Pid::from_child(&child);
+    let waited = child.wait_timeout(Duration::from_secs(seconds.into()));
+    // A leader can exit successfully while its children are still running.
+    let cleanup = process::kill_process_group(group, Signal::KILL);
+    if cleanup.is_err() && !matches!(waited, Ok(Some(_))) {
+        let _ = child.kill();
+    }
+    child.wait().with_context(|| format!("reap {program}"))?;
+    if let Err(error) = cleanup
+        && error != Errno::SRCH
+    {
+        return Err(error).with_context(|| format!("stop {program} process group"));
+    }
+
+    let status = waited.with_context(|| format!("wait for {program}"))?;
+    let mut message = match status {
+        Some(status) if status.success() => return Ok(Vec::new()),
+        Some(status) => format!("{program} failed ({status})"),
+        None => format!("{program} timed out after {seconds}s"),
+    };
+    for mut stream in [stdout, stderr] {
+        let len = stream.metadata()?.len();
+        stream.rewind()?;
+        let mut bytes = Vec::new();
+        stream.take(len).read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
         if !text.trim().is_empty() {
             message.push('\n');
             message.push_str(text.trim_end_matches('\n'));
         }
     }
-    Finding {
+    ensure!(status.is_some(), "{message}");
+    Ok(vec![Finding {
         message,
         ..Finding::default()
-    }
+    }])
+}
+
+#[cfg(not(unix))]
+fn execute(_: &Workspace, invocation: &Invocation) -> Result<Vec<Finding>> {
+    Err(anyhow!(
+        "running {} requires Unix process groups",
+        invocation.program.display()
+    ))
 }

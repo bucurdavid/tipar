@@ -17,7 +17,7 @@ struct Config {
     rules: Vec<Rule>,
 }
 
-fn read(scope: Scope, path: &str) -> Result<Config> {
+fn read(scope: &Scope, path: &str) -> Result<Config> {
     toml::from_str(&git::read(scope, path)?).with_context(|| format!("invalid {path}"))
 }
 
@@ -28,7 +28,7 @@ fn repo_relative(path: &Path) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
-pub(crate) fn rules(scope: Scope) -> Result<Vec<Rule>> {
+pub(crate) fn rules(scope: &Scope) -> Result<Vec<Rule>> {
     let Config { include, mut rules } = read(scope, "tipar.toml")?;
     for path in include {
         ensure!(
@@ -49,13 +49,21 @@ pub(crate) fn rules(scope: Scope) -> Result<Vec<Rule>> {
         let id = &rule.id;
         ensure!(!id.trim().is_empty(), "rule id cannot be blank");
         ensure!(ids.insert(id), "duplicate rule id: {id}");
+        globs(rule)?;
         if let Some(fix) = &rule.fix {
             ensure!(!fix.trim().is_empty(), "{id}: fix cannot be blank");
         }
         if let Check::Ast { pattern } = &rule.check {
             ensure!(!pattern.trim().is_empty(), "{id}: pattern cannot be blank");
         }
-        if let Check::Command { cwd, program, .. } = &mut rule.check {
+        if let Check::Command {
+            cwd,
+            program,
+            args,
+            dependencies,
+            ..
+        } = &mut rule.check
+        {
             ensure!(!program.trim().is_empty(), "{id}: program cannot be blank");
             ensure!(
                 repo_relative(cwd),
@@ -66,31 +74,45 @@ pub(crate) fn rules(scope: Scope) -> Result<Vec<Rule>> {
             {
                 *cwd = relative.to_owned();
             }
-            if let Some(other) = commands.insert(&rule.check, id) {
+            for path in dependencies {
+                ensure!(
+                    !path.as_os_str().is_empty()
+                        && path.components().all(|c| matches!(c, Component::Normal(name) if !name.eq_ignore_ascii_case(".git"))),
+                    "{id}: dependencies must be directories relative to the repository root: {path:?}"
+                );
+            }
+            if let Some(other) =
+                commands.insert((cwd.as_path(), program.as_str(), args.as_slice()), id)
+            {
                 anyhow::bail!(
                     "{id} and {other} run the same check. Combine their paths in one rule."
                 );
             }
         }
-        globs(rule)?;
     }
     Ok(rules)
 }
 
-fn globs(rule: &Rule) -> Result<GlobSet> {
+fn globs(rule: &Rule) -> Result<(GlobSet, GlobSet)> {
     ensure!(!rule.paths.is_empty(), "{}: paths cannot be empty", rule.id);
+    Ok((
+        glob_set(&rule.id, &rule.paths)?,
+        glob_set(&rule.id, &rule.exclude)?,
+    ))
+}
+
+fn glob_set(id: &str, patterns: &[String]) -> Result<GlobSet> {
     let mut set = GlobSetBuilder::new();
-    for path in &rule.paths {
+    for path in patterns {
         ensure!(
             repo_relative(Path::new(path)),
-            "{}: invalid path {path:?}",
-            rule.id
+            "{id}: invalid path {path:?}"
         );
         set.add(
             GlobBuilder::new(path.strip_prefix("./").unwrap_or(path))
                 .literal_separator(true)
                 .build()
-                .with_context(|| format!("{}: invalid glob {path:?}", rule.id))?,
+                .with_context(|| format!("{id}: invalid glob {path:?}"))?,
         );
     }
     Ok(set.build()?)
@@ -108,15 +130,16 @@ pub(crate) struct Job<'a> {
 pub(crate) fn build<'a>(
     rules: &'a [Rule],
     changes: &[git::Change],
-    scope: Scope,
+    scope: &Scope,
 ) -> Result<Vec<Job<'a>>> {
     let mut jobs = Vec::new();
     let mut snapshot = None;
     for rule in rules {
-        let paths = globs(rule)?;
+        let (paths, exclude) = globs(rule)?;
+        let selected = |path: &str| paths.is_match(path) && !exclude.is_match(path);
         let mut matches: Vec<_> = changes
             .iter()
-            .filter(|change| paths.is_match(&change.path))
+            .filter(|change| selected(&change.path))
             .collect();
         if matches.iter().any(|change| change.deleted) {
             match &rule.check {
@@ -131,7 +154,7 @@ pub(crate) fn build<'a>(
                     };
                     let dirs: HashSet<_> = present
                         .iter()
-                        .filter(|file| paths.is_match(file))
+                        .filter(|file| selected(file))
                         .filter_map(|file| Path::new(file).parent())
                         .collect();
                     matches.retain(|change| {

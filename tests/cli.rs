@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const TIPAR: &str = env!("CARGO_BIN_EXE_tipar");
@@ -17,7 +18,7 @@ impl Repo {
         repo
     }
 
-    fn run(&self, program: &str, args: &[&str], status: i32) -> String {
+    fn output(&self, program: &str, args: &[&str], status: i32) -> Output {
         let bin = Path::new(TIPAR).parent().unwrap();
         let output = Command::new(program)
             .args(args)
@@ -34,7 +35,11 @@ impl Repo {
             Some(status),
             "{program} {args:?}: {output:?}"
         );
-        String::from_utf8(output.stdout).unwrap()
+        output
+    }
+
+    fn run(&self, program: &str, args: &[&str], status: i32) -> String {
+        String::from_utf8(self.output(program, args, status).stdout).unwrap()
     }
 
     fn git(&self, args: &[&str]) {
@@ -121,7 +126,82 @@ fix = "Remove the dump"
 }
 
 #[test]
-fn staged_command_requires_a_clean_worktree() {
+fn base_requires_a_ref_and_conflicts_with_other_scopes() {
+    let repo = Repo::new();
+    repo.write("tipar.toml", "");
+    let result = repo.check(&["--base", "missing..ref"], 2);
+    assert!(result["error"].is_string(), "{result}");
+    repo.tipar(&["check", "--base"], 2);
+    for scope in ["--all", "--staged"] {
+        let output = repo.output(TIPAR, &["check", "--base", "HEAD", scope], 2);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("--base") && error.contains(scope), "{error}");
+    }
+}
+
+#[test]
+fn base_uses_the_merge_base_and_reads_only_committed_inputs() {
+    let repo = Repo::new();
+    repo.git(&["config", "user.name", "Fixture"]);
+    repo.git(&["config", "user.email", "fixture@example.invalid"]);
+    let commit = |message: &str| {
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", message]);
+    };
+    repo.write("tipar.toml", "include = ['policy.toml']\n");
+    repo.write(
+        "policy.toml",
+        r#"
+[[rules]]
+id = "clock"
+paths = ["**/*.ts"]
+exclude = ["generated/**"]
+pattern = "Date.now()"
+
+[[rules]]
+id = "read"
+paths = ["timer.ts"]
+program = "sh"
+args = ["check.sh", "{files}"]
+"#,
+    );
+    repo.write(
+        "check.sh",
+        "grep -qF 'Date.now()' \"$1\" && test ! -e local.txt\n",
+    );
+    repo.write("other.ts", "Date.now();\n");
+    commit("common ancestor");
+    repo.git(&["branch", "topic"]);
+    repo.write("other.ts", "clock();\n");
+    commit("base branch change");
+    repo.git(&["branch", "upstream"]);
+    repo.git(&["switch", "-q", "topic"]);
+    repo.write("timer.ts", "Date.now();\n");
+    repo.write("generated/file.ts", "Date.now();\n");
+    commit("topic branch change");
+
+    repo.write("timer.ts", "clock();\n");
+    repo.write("policy.toml", "invalid toml");
+    repo.git(&["add", "."]);
+    repo.write("tipar.toml", "invalid toml");
+    repo.write("check.sh", "exit 1\n");
+    repo.write("local.txt", "untracked");
+    let result = repo.check(&["--base", "upstream"], 1);
+    assert_eq!(result["scope"], "base");
+    assert_eq!(result["jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(result["jobs"][0]["files"], json!(["timer.ts"]));
+    assert_eq!(result["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(result["diagnostics"][0]["id"], "clock");
+    assert_eq!(repo.read("timer.ts"), "clock();\n");
+    assert_eq!(repo.read("local.txt"), "untracked");
+    assert_eq!(
+        repo.run("git", &["show", ":policy.toml"], 0),
+        "invalid toml"
+    );
+}
+
+#[test]
+fn staged_command_uses_the_clean_worktree_but_refuses_hidden_edits() {
     let repo = Repo::new();
     repo.write(
         "tipar.toml",
@@ -136,22 +216,102 @@ fix = "Check files"
 "#,
     );
     repo.write(".gitignore", "/log\n");
-    repo.write("record.sh", "echo \"$1\" >> log\n");
+    repo.write(
+        "record.sh",
+        "test ! -e untracked.txt && echo \"$1\" >> log\n",
+    );
     repo.write("app.ts", "");
     repo.git(&["add", "."]);
     repo.write("untracked.txt", "");
-    repo.check(&["--staged"], 2);
+    repo.check(&["--staged"], 0);
     assert!(!repo.0.path().join("log").exists());
 
     fs::remove_file(repo.0.path().join("untracked.txt")).unwrap();
-    repo.git(&["update-index", "--assume-unchanged", "app.ts"]);
-    repo.write("app.ts", "unstaged");
-    repo.check(&["--staged"], 2);
-    assert!(!repo.0.path().join("log").exists());
-    repo.git(&["update-index", "--no-assume-unchanged", "app.ts"]);
-    repo.git(&["add", "app.ts"]);
+    for flag in ["assume-unchanged", "skip-worktree"] {
+        repo.git(&["update-index", &format!("--{flag}"), "app.ts"]);
+        repo.write("app.ts", flag);
+        repo.check(&["--staged"], 2);
+        assert!(!repo.0.path().join("log").exists());
+        repo.git(&["update-index", &format!("--no-{flag}"), "app.ts"]);
+        repo.git(&["add", "app.ts"]);
+    }
     repo.check(&["--staged"], 0);
     assert_eq!(repo.read("log"), "./app.ts\n");
+}
+
+#[test]
+fn staged_command_shares_only_the_named_binary_and_explicit_dependencies() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        r#"
+[[rules]]
+id = "lint"
+paths = ["web/**/*.ts"]
+cwd = "web"
+program = "./node_modules/.bin/lint"
+args = ["{files}"]
+"#,
+    );
+    repo.write(".gitignore", "web/node_modules/\nweb/.env\nweb/.tools/\n");
+    repo.write("web/app.ts", "staged");
+    repo.git(&["add", "."]);
+    repo.write("web/app.ts", "unstaged");
+    repo.write("web/extra.ts", "");
+    repo.write("web/.env", "");
+    repo.write("web/.tools/secrets", "private");
+    repo.write("web/node_modules/config", "dependency");
+    let rule = repo.read("tipar.toml");
+    repo.write(
+        "tipar.toml",
+        &rule.replace("./node_modules/.bin/lint", "./.tools/bin/lint"),
+    );
+    repo.git(&["add", "tipar.toml"]);
+    repo.write(
+        "web/.tools/bin/lint",
+        "#!/bin/sh\ntest ! -e .tools/secrets && test ! -e node_modules\n",
+    );
+    repo.run("chmod", &["+x", "web/.tools/bin/lint"], 0);
+    repo.check(&["--staged"], 0);
+    repo.write(
+        "tipar.toml",
+        &format!("{rule}dependencies = ['web/node_modules']\n"),
+    );
+    repo.git(&["add", "tipar.toml"]);
+    let tool = "web/node_modules/.bin/lint";
+    repo.write(
+        tool,
+        r#"#!/bin/sh
+set -e
+test "$#" = 1
+test "$1" = ./app.ts
+test ! -e extra.ts
+test ! -e .env
+cat "$1" node_modules/config > "$HOME/observed"
+"#,
+    );
+    repo.run("chmod", &["+x", tool], 0);
+    repo.check(&["--staged"], 0);
+    assert_eq!(repo.read("observed"), "stageddependency");
+    assert_eq!(repo.read("web/app.ts"), "unstaged");
+}
+
+#[test]
+fn temporary_checkout_does_not_run_git_filters() {
+    let repo = Repo::new();
+    repo.write(".gitattributes", "input filter=probe\n");
+    repo.write("input", "original\n");
+    repo.write(
+        "tipar.toml",
+        "[[rules]]\nid='read'\npaths=['input']\nprogram='cat'\nargs=['{files}']\n",
+    );
+    repo.git(&["add", "."]);
+    for key in ["filter.probe.clean", "filter.probe.smudge"] {
+        repo.git(&["config", key, "touch \"$HOME/ran-filter\"; cat"]);
+    }
+    repo.write("input", "changed\n");
+    repo.check(&["--staged"], 0);
+    assert!(!repo.0.path().join("ran-filter").exists());
 }
 
 #[test]
@@ -178,10 +338,25 @@ fix = "Check formatting"
 "#,
     );
     repo.write("src/app.ts", "original\n");
-    repo.write("rewrite.sh", "echo corrected > \"$1\"\n");
-    repo.write("verify.sh", "touch ran-verify\ngrep -qx corrected \"$1\"\n");
+    repo.write(".gitignore", "/before\n");
+    repo.write(
+        "rewrite.sh",
+        "cat \"$1\" > \"$HOME/before\"\necho corrected > \"$1\"\n",
+    );
+    repo.write(
+        "verify.sh",
+        "touch \"$HOME/ran-verify\"\ngrep -qx corrected \"$1\"\n",
+    );
     repo.git(&["add", "."]);
 
+    repo.write("src/app.ts", "unstaged\n");
+    repo.check(&["--staged"], 2);
+    assert_eq!(repo.read("before"), "original\n");
+    assert_eq!(repo.read("src/app.ts"), "unstaged\n");
+    assert!(!repo.0.path().join("ran-verify").exists());
+    assert_eq!(repo.run("git", &["show", ":src/app.ts"], 0), "original\n");
+
+    repo.git(&["restore", "src/app.ts"]);
     repo.check(&["--staged"], 2);
     assert_eq!(repo.read("src/app.ts"), "corrected\n");
     assert!(!repo.0.path().join("ran-verify").exists());
@@ -197,6 +372,7 @@ fn deletions_trigger_only_surviving_matching_dirs_and_project_commands() {
 [[rules]]
 id = "dirs"
 paths = ["**/*.in"]
+exclude = ["**/generated.in"]
 program = "check"
 args = ["{dirs}"]
 
@@ -215,6 +391,7 @@ args = ["{files}", "{dirs}"]
 id = "forbid"
 kind = "forbid"
 paths = ["**/*.in"]
+exclude = ["**/generated.in"]
 "#,
     );
     let deleted = ["gone/a.in", "kept/a.in", "other/a.in"];
@@ -228,6 +405,7 @@ paths = ["**/*.in"]
     repo.write("gone/a.in/config.out", "");
     repo.write("kept/b.in", "");
     repo.write("other/b.out", "");
+    repo.write("other/generated.in", "");
     repo.write("other/nested/b.in", "");
     let plan = repo.check(&["--dry-run"], 0);
     let jobs = &plan["jobs"];
@@ -239,10 +417,12 @@ paths = ["**/*.in"]
         jobs[0]["invocation"]["args"],
         json!(["./kept", "./other/nested"])
     );
-    assert_eq!(jobs[1]["files"].as_array().unwrap().len(), 5);
-    for job in [&jobs[2], &jobs[3]] {
-        assert_eq!(job["files"], json!(["kept/b.in", "other/nested/b.in"]));
-    }
+    assert_eq!(jobs[1]["files"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        jobs[2]["files"],
+        json!(["kept/b.in", "other/generated.in", "other/nested/b.in"])
+    );
+    assert_eq!(jobs[3]["files"], json!(["kept/b.in", "other/nested/b.in"]));
     let all = repo.check(&["--all", "--dry-run"], 0);
     assert_eq!(
         all["jobs"][0]["files"],
@@ -258,7 +438,8 @@ fn dry_run_groups_files_without_running_the_command() {
         r#"
 [[rules]]
 id = "record"
-paths = ["web/**/*.ts"]
+paths = ["**/*.ts"]
+exclude = ["./web/generated/**", "other.ts"]
 cwd = "web"
 program = "sh"
 args = ["record.sh", "{files}", "x{dirs}", "{dirs}"]
@@ -268,6 +449,7 @@ args = ["record.sh", "{files}", "x{dirs}", "{dirs}"]
     repo.write("web/-flag.ts", "");
     repo.write("web/src/a b;$.ts", "");
     repo.write("web/src/z.ts", "");
+    repo.write("web/generated/skipped.ts", "");
     repo.write("other.ts", "");
 
     let preview = repo.tipar(&["check", "--dry-run", "--all"], 0);
@@ -358,6 +540,7 @@ fn command_failure_preserves_both_streams_without_a_fix() {
 id = "check"
 paths = ["input"]
 program = "sh"
+timeout = 5
 args = ["-c", "echo '[{}]'; echo details >&2; exit 7"]
 "#,
     );
@@ -377,6 +560,52 @@ args = ["-c", "echo '[{}]'; echo details >&2; exit 7"]
 }
 
 #[test]
+fn command_timeout_keeps_both_streams_even_when_the_command_changes_its_inputs() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        r#"
+[[rules]]
+id = "slow-check"
+paths = ["noisy.sh"]
+program = "sh"
+args = ["noisy.sh"]
+timeout = 1
+"#,
+    );
+    repo.write(
+        "noisy.sh",
+        r#"burst() { awk 'BEGIN { for (i = 0; i < 20000; i++) print "0123456789abcdef" }'; }
+burst
+burst >&2
+echo stdout-end
+echo stderr-end >&2
+echo changed >> noisy.sh
+sleep 7 &
+wait
+"#,
+    );
+    repo.git(&["add", "."]);
+    repo.write("noisy.sh", "# unstaged\n");
+    let start = Instant::now();
+    let result = repo.check(&["--staged"], 2);
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "waited {elapsed:?}");
+    assert_eq!(repo.read("noisy.sh"), "# unstaged\n");
+    let finding = &result["diagnostics"][0];
+    assert_eq!(finding["id"], "slow-check");
+    let message = finding["message"].as_str().unwrap();
+    assert!(message.contains("timed out"));
+    assert!(message.contains("stdout-end") && message.contains("stderr-end"));
+    assert!(
+        result["diagnostics"][1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed")
+    );
+}
+
+#[test]
 fn invalid_rules_fail_even_without_matches() {
     let repo = Repo::new();
     for (fields, expected) in [
@@ -390,6 +619,20 @@ fn invalid_rules_fail_even_without_matches() {
         ("kind = 'ast'", "pattern"),
         ("kind = 'go-vet'", "go-vet"),
         ("kind = 'forbid'\nprogram = 'cmd'", "program"),
+        ("kind = 'forbid'\ntimeout = 1", "timeout"),
+        ("pattern = 'a()'\ntimeout = 1", "timeout"),
+        ("program = 'cmd'\ntimeout = 'soon'", "timeout"),
+        ("program = 'cmd'\ntimeout = 0", "timeout"),
+        ("program = 'cmd'\ntimeout = -1", "timeout"),
+        ("program = 'cmd'\ntimeout = 1.5", "timeout"),
+        ("program = 'cmd'\ntimeout = 4294967296", "timeout"),
+        ("program = 'cmd'\nexclude = ['../outside']", "outside"),
+        ("program = 'cmd'\nexclude = ['[']", "glob"),
+        ("program = 'cmd'\ndependencies = ['.git']", "dependencies"),
+        (
+            "program = 'cmd'\ndependencies = ['../private']",
+            "dependencies",
+        ),
         ("program = 'cmd'\nother = 1", "other"),
         ("program = 'cmd'\nfix = ' '", "fix"),
         ("program = 'cmd'\ncwd = '../outside'", "cwd"),
@@ -448,9 +691,11 @@ fn structural_rules_match_calls_across_bundled_grammars() {
 id = "calls"
 kind = "ast"
 paths = ["src/**"]
+exclude = ["src/generated/**"]
 pattern = "log($$$ARGS)"
 "#,
     );
+    repo.write("src/generated/skip.ts", "log(0);");
     let sources = [
         ("a.go", "package app\nfunc main() { log(1) }\n"),
         ("b.js", "const text = 'log(1)'; log(2);"),

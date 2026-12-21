@@ -32,8 +32,10 @@ args = ["vet", "{dirs}"]
 [[rules]]
 id = "lint"
 paths = ["web/**/*.{js,ts}"]
+exclude = ["web/generated/**"]
 program = "biome"
 args = ["check", "{files}"]
+timeout = 30
 fix = "Correct the reported lint and formatting errors."
 ```
 
@@ -48,6 +50,9 @@ Give each rule a unique `id` and a list of `paths`. Globs start at the Git root.
 `*` matches within a directory. `**` spans directories. An optional `fix` gives
 advice on failure. Tipar never applies it.
 
+Every rule can set `exclude` with the same root-relative globs as `paths`.
+In every scope, `exclude` takes precedence over `paths`.
+
 Use `pattern` to match syntax in existing files. The example catches calls to
 `Date.now()`, not comments or strings. Tipar embeds ast-grep, so you need no
 separate install. The library selects a grammar by file extension. Unsupported
@@ -57,6 +62,10 @@ Use `program` instead of `pattern` to run a command once per matching rule.
 Set `cwd` relative to the root or omit it to run at the root. `args` defaults to `[]`.
 Combine paths if two rules use the same command, arguments, and working directory.
 
+Only command rules accept `timeout`. Set it to a positive integer in seconds.
+The default is 60 seconds. Commands require Unix process groups. On timeout,
+Tipar stops the group, reports the rule, and exits with code `2`.
+
 Tipar passes arguments literally without a shell. Two whole arguments have special meanings:
 
 - `{files}` passes each matching file as a separate argument, such as `./src/a b.ts`.
@@ -65,11 +74,12 @@ Tipar passes arguments literally without a shell. Two whole arguments have speci
 Both lists are sorted and relative to `cwd`. Matched paths must be under `cwd`
 when you use either argument. `{files}` skips deletions, even alongside `{dirs}`.
 With `{dirs}` alone, a deletion counts only if another matching file remains
-directly in that directory in the selected snapshot. Without either argument,
-even a deletion triggers the command. A rename counts as a deletion and an addition.
+directly in that directory in the selected snapshot. Excluded files don't count.
+Without either argument, even a deletion triggers the command.
+A rename counts as a deletion and an addition.
 
-Use `kind = "forbid"` with `id`, `paths`, and optional `fix` to report matching
-paths without a command. It ignores deletions.
+Use `kind = "forbid"` to report matching paths without a command.
+It ignores deletions.
 To share rules, put `include = ["rules/shared.toml"]` before the first `[[rules]]`.
 Included files must be local and cannot include other files.
 
@@ -99,17 +109,37 @@ Warnings alone do not block a commit.
 
 ## Run checks
 
-`tipar rules [--json]` lists the configured rules. `tipar check` accepts these options:
+`tipar rules [--json]` lists the configured rules. To change the scope of
+`tipar check`, choose at most one option:
 
 - `--all` selects all present tracked files and nonignored untracked files.
-- `--staged` selects staged changes and reads rules, includes, and pattern inputs from the Git index.
-- `--dry-run` previews matching files and commands without running checks.
-- `--json` returns `{scope, jobs, diagnostics}` or `{error}` if the whole check fails.
+- `--staged` selects staged changes and reads the config, includes, and inputs
+  from the Git index. Staged commands reject `assume-unchanged` and `skip-worktree` entries.
+- `--base <ref>` selects changes committed on `HEAD` since its merge base
+  with `<ref>`. It reads the config, includes, and inputs from `HEAD` only.
+  The ref and history must exist locally. Tipar never fetches.
 
-Staged commands run in the working tree. Tipar checks for unstaged changes,
-nonignored untracked files, and index flags that hide edits before the first
-command and after each command. Use read-only checks. Tipar does not undo
-changes, and commands can still read ignored files.
+In any scope, `--dry-run` previews matching files and commands without running
+checks. Add `--json` for `{scope, jobs, diagnostics}` or `{error}` if the whole check fails.
+
+### Commands with `--staged` or `--base`
+
+If the working tree is clean and matches the selected snapshot, Tipar runs
+commands there. Otherwise, it creates one temporary checkout of the index
+or `HEAD` for all commands. Tipar never stashes or edits your working tree.
+The checkout has no `.git`. Tipar disables Git filters, so large-file pointers
+stay pointers. Dangling symlinks and links outside the checkout stop the check.
+
+Tipar omits untracked files. If `program` names an ignored executable like
+`./node_modules/.bin/eslint`, Tipar links just that executable. If the config
+also imports packages, add `dependencies = ["node_modules"]` to the command
+rule. List only ignored directories relative to the repository root. These
+links expose live files to all commands in the temporary checkout.
+
+Run only trusted, read-only commands. Tipar checks tracked inputs after each
+command but does not sandbox commands or undo their changes.
+
+### Exit codes
 
 Tipar reports failed commands' stdout and stderr without parsing them.
 Exit code `0` means the checks passed, nothing matched, or the preview succeeded.
