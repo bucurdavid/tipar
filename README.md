@@ -50,9 +50,15 @@ project = true
 
 `tipar init --hook` installs a local pre-commit hook that runs `tipar check --staged`.
 Stage the config and make sure Git can find `tipar` on `PATH`.
-`tipar init --skill` writes `.agents/skills/tipar/SKILL.md`.
-Neither option replaces existing files. To update an installed skill,
-move your copy aside, run `tipar init --skill`, then reapply any local changes.
+
+`tipar init --skill` installs the [agent skill](SKILL.md) and its
+[booking platform example](references/booking-platform.toml) under
+`.agents/skills/tipar/`. The example shows how to combine rules and requirements
+across clients and services. Installing it leaves your project's rules and
+requirements unchanged.
+
+Neither option replaces existing files. To update an installed skill, move
+the skill directory aside, run `tipar init --skill`, then reapply local changes.
 Run `tipar help <command>` for syntax and examples.
 
 ## Find applicable requirements

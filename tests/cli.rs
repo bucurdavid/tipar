@@ -124,9 +124,11 @@ fn init_installs_only_requested_files_and_preserves_edits() {
     let repo = Repo::new();
     let hook = ".git/hooks/pre-commit";
     let skill = ".agents/skills/tipar/SKILL.md";
+    let example = ".agents/skills/tipar/references/booking-platform.toml";
     repo.tipar(&["init"], 0);
     assert!(!repo.0.path().join(hook).exists());
     assert!(!repo.0.path().join(skill).exists());
+    assert!(!repo.0.path().join(example).exists());
     assert!(repo.read("tipar.toml").contains("# [[rules]]"));
     assert!(repo.read("tipar.toml").contains("# [[requirements]]"));
     assert!(ids(&repo.context(&["--all"], 0)).is_empty());
@@ -142,13 +144,39 @@ fn init_installs_only_requested_files_and_preserves_edits() {
     assert!(repo.read(skill).contains("tipar"));
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("SKILL.md");
     assert_eq!(repo.read(skill), fs::read_to_string(source).unwrap());
+    assert!(
+        repo.read(skill)
+            .contains("](references/booking-platform.toml)")
+    );
+    assert_eq!(
+        repo.read(example),
+        include_str!("../references/booking-platform.toml")
+    );
+    assert!(ids(&repo.context(&["--all"], 0)).is_empty());
+    assert_eq!(repo.tipar(&["rules"], 0), "");
     assert!(repo.read(hook).contains("--staged"));
 
     repo.write(hook, "# custom hook\n");
     repo.write(skill, "Custom skill\n");
+    repo.write(example, "# custom example\n");
     repo.tipar(&init, 0);
     assert_eq!(repo.read(hook), "# custom hook\n");
     assert_eq!(repo.read(skill), "Custom skill\n");
+    assert_eq!(repo.read(example), "# custom example\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_rejects_a_symlink_in_place_of_skill_references() {
+    let repo = Repo::new();
+    let skill = repo.0.path().join(".agents/skills/tipar");
+    fs::create_dir_all(&skill).unwrap();
+    let outside = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), skill.join("references")).unwrap();
+
+    repo.tipar(&["init", "--skill"], 2);
+    assert!(!skill.join("SKILL.md").exists());
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
 }
 
 #[test]

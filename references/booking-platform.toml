@@ -1,0 +1,96 @@
+# Booking platform: web, mobile, shared API client, Go backend and workers.
+# Assumes Biome, Go, Node.js and the project's tools/check-api-client.mjs.
+
+[[requirements]]
+id = "cancellation-authority"
+paths = [
+  "apps/{web,mobile}/src/**/bookings/**",
+  "backend/internal/bookings/**",
+  "contracts/openapi.yaml",
+]
+description = """
+Clients render the API's allowedActions. The backend rechecks eligibility
+when cancelling, because the booking may have changed since it was shown.
+"""
+
+[[requirements]]
+id = "refund-retries"
+paths = ["backend/internal/{bookings,payments,refunds}/**", "backend/migrations/**"]
+description = """
+Use one stable refund ID per cancellation, including across retries.
+A timeout can hide a successful refund. Reconcile its status with the
+payment provider before attempting another charge reversal.
+"""
+
+[[requirements]]
+id = "cancellation-events"
+paths = [
+  "backend/internal/{bookings,outbox}/**",
+  "backend/cmd/notifications/**",
+  "contracts/events/**",
+]
+description = """
+Save the cancellation and its outbox event in one transaction.
+The notification worker must deduplicate by event ID because delivery
+can repeat after a crash.
+"""
+
+[[requirements]]
+id = "mobile-compatibility"
+paths = ["contracts/openapi.yaml", "packages/api-client/**", "backend/internal/http/**"]
+description = """
+Support installed mobile clients during API changes. Introduce new fields
+before retiring old ones, and keep the old response shape until the
+oldest supported app version no longer needs it.
+"""
+
+[[rules]]
+id = "use-shared-client"
+paths = ["apps/{web,mobile}/src/**/*.{ts,tsx}"]
+exclude = ["**/*.test.{ts,tsx}", "**/__tests__/**"]
+pattern = "fetch($$$ARGS)"
+fix = "Use the shared client, e.g. await api.bookings.cancel(bookingId)."
+
+[[rules]]
+id = "no-local-api-copies"
+paths = ["apps/{web,mobile}/src/generated/api/**"]
+kind = "forbid"
+fix = "Generate the client once in packages/api-client and import it from there."
+
+[[rules]]
+id = "explicit-booking-time"
+paths = ["backend/internal/bookings/domain/**/*.go"]
+exclude = ["**/*_test.go"]
+pattern = "time.Now()"
+fix = "Pass the decision time into the domain, e.g. CanCancel(booking, now)."
+
+[[rules]]
+id = "lint-clients"
+paths = ["apps/{web,mobile}/src/**/*.{ts,tsx}", "packages/api-client/src/**/*.ts"]
+exclude = ["**/generated/**"]
+program = "biome"
+args = ["check", "{files}"]
+
+[[rules]]
+id = "vet-go-packages"
+paths = ["backend/**/*.go"]
+cwd = "backend"
+program = "go"
+args = ["vet", "{dirs}"]
+
+[[rules]]
+id = "backend-tests"
+paths = ["backend/**/*.go", "backend/go.{mod,sum}", "backend/migrations/**", "contracts/**"]
+cwd = "backend"
+program = "go"
+args = ["test", "./..."]
+project = true
+timeout = 180
+
+[[rules]]
+id = "api-client-drift"
+paths = ["contracts/openapi.yaml", "packages/api-client/**", "tools/check-api-client.mjs"]
+program = "node"
+args = ["tools/check-api-client.mjs"]
+project = true
+fix = "Regenerate packages/api-client from the current OpenAPI contract."

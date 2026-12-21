@@ -23,10 +23,11 @@ Stage tipar.toml and make sure Git can find tipar on PATH before you commit.
 Tipar refuses to install the hook if core.hooksPath is set or if the Git
 directory is linked or shared. In that case, add the command to your own hook.
 
---skill also writes .agents/skills/tipar/SKILL.md for coding agents.
+--skill installs SKILL.md and a worked example, references/booking-platform.toml,
+under .agents/skills/tipar/. The example stays separate from your configuration.
 
-Tipar never replaces an existing file. To update an installed skill, move your
-copy aside, run `tipar init --skill`, then reapply any local changes."#;
+Tipar never replaces an existing file. To update the skill, move the skill
+directory aside, run `tipar init --skill`, then reapply any local changes."#;
 
 pub(crate) const RULES: &str = r#"Lists and validates working-tree rules.
 It runs no checks and ignores requirements.

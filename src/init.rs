@@ -5,7 +5,13 @@ use std::path::Path;
 use std::process::Command;
 
 const HOOK: &str = ".git/hooks/pre-commit";
-const SKILL: &str = ".agents/skills/tipar/SKILL.md";
+const SKILL_FILES: [(&str, &str); 2] = [
+    (
+        ".agents/skills/tipar/references/booking-platform.toml",
+        include_str!("../references/booking-platform.toml"),
+    ),
+    (".agents/skills/tipar/SKILL.md", include_str!("../SKILL.md")),
+];
 
 fn regular_file(path: &str) -> Result<bool> {
     match fs::symlink_metadata(path) {
@@ -110,14 +116,21 @@ pub fn run(hook: bool, skill: bool) -> Result<()> {
         }
     }
     if skill {
-        for parent in [".agents", ".agents/skills", ".agents/skills/tipar"] {
+        for parent in [
+            ".agents",
+            ".agents/skills",
+            ".agents/skills/tipar",
+            ".agents/skills/tipar/references",
+        ] {
             directory(parent)?;
         }
-        if regular_file(SKILL)? {
-            println!("Kept the existing {SKILL}.");
-        } else {
-            install(SKILL, include_str!("../SKILL.md"))?;
-            println!("Installed {SKILL}.");
+        for (path, content) in SKILL_FILES {
+            if regular_file(path)? {
+                println!("Kept the existing {path}.");
+            } else {
+                install(path, content)?;
+                println!("Installed {path}.");
+            }
         }
     }
     println!("Review tipar.toml, then run `tipar check`.");
