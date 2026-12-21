@@ -22,6 +22,16 @@ impl Scope {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Requirement {
+    pub id: String,
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    pub description: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Rule {
     pub id: String,
     pub paths: Vec<String>,

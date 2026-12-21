@@ -1,6 +1,7 @@
 # Tipar
 
-Tipar checks code patterns and runs project commands on changed paths.
+Tipar shows project requirements for the paths you plan to edit.
+It checks code patterns and runs project commands on changed paths.
 By default, `tipar check` selects staged and unstaged changes plus untracked
 files that Git doesn't ignore.
 
@@ -50,7 +51,62 @@ project = true
 `tipar init --hook` installs a local pre-commit hook that runs `tipar check --staged`.
 Stage the config and make sure Git can find `tipar` on `PATH`.
 `tipar init --skill` writes `.agents/skills/tipar/SKILL.md`.
-Neither option replaces existing files.
+Neither option replaces existing files. To update an installed skill,
+move your copy aside, run `tipar init --skill`, then reapply any local changes.
+Run `tipar help <command>` for syntax and examples.
+
+## Find applicable requirements
+
+Use `[[requirements]]` for decisions that need judgment. Give each entry an
+`id`, `paths`, and a nonblank `description`. The description can span lines.
+
+```toml
+[[requirements]]
+id = "billing-time"
+paths = ["src/billing/**/*.ts"]
+exclude = ["src/billing/generated/**"]
+description = """
+Use the customer's time zone for billing dates.
+A UTC date can put a charge in the wrong billing period.
+"""
+```
+
+`paths` and optional `exclude` use the same root-relative globs as rules.
+Exclusions win. Use `paths = ["**/*"]` for project-wide guidance.
+
+Before you edit, pass the paths you plan to change:
+
+```sh
+tipar context src/billing/invoice.ts
+```
+
+Tipar prints the `id` and full description of each matching requirement.
+Paths start at the directory where you run Tipar, and Tipar reads them literally:
+
+- A file matches as itself, even if Git ignores it.
+- A missing path counts as a planned file. If it ends in a slash, Tipar
+  reports an error. Pass the planned file paths instead.
+- A directory, including `.`, stands for its tracked and nonignored untracked files.
+  If it has none, or is a submodule, Tipar reports an error. Pass file paths instead.
+
+Tipar rejects empty and absolute paths, `..` and `.git` components, and paths
+through or to symlinks.
+
+Without paths or a scope option, Tipar uses current changes, including deletions
+and both sides of renames. Instead of paths, you can choose one scope:
+
+- `--staged` reads changed paths, config, and includes from the Git index.
+- `--base <ref>` selects committed changes since the merge base with `<ref>`
+  and reads the config and includes from `HEAD`.
+- `--all` lists every requirement, even if no files match.
+
+`tipar context --json` returns `{scope, requirements}`, or `{error}` on failure.
+The exit code is `0` whether or not a requirement matches, and `2` on error.
+
+`tipar context` runs no project commands and doesn't validate rules.
+`tipar check` and `tipar rules` ignore requirements, even malformed ones.
+All three commands reject invalid TOML, invalid includes, and unknown
+top-level names.
 
 ## Configure rules
 
@@ -95,10 +151,13 @@ Tipar passes only the arguments you specify. You can omit `args` in this mode.
 
 Use `kind = "forbid"` to report matching paths without a command.
 
-To share rules, put `include = ["rules/shared.toml"]` before the first `[[rules]]`.
-Included files must be local and cannot include other files.
+To share rules or requirements, put `include = ["rules/shared.toml"]` at
+the top of `tipar.toml`. Tipar reads the main file first, then local files
+in the order listed. Included files cannot include other files.
 
 ### Migrate existing rules
+
+Existing v0.3 configurations work unchanged in v0.4.
 
 When upgrading from v0.2, update commands that lack a whole `{files}` or `{dirs}`
 argument. Add one or both if the tool accepts paths. Otherwise, set
@@ -106,7 +165,7 @@ argument. Add one or both if the tool accepts paths. Otherwise, set
 its input separately, as in `args = ["--input", "{files}"]`. Tipar rejects
 `{files}` or `{dirs}` anywhere inside a larger argument, even with `project = true`.
 It also rejects commands that declare both modes or neither, even when no paths match.
-Run `tipar rules` to validate the configuration.
+Run `tipar rules` to validate the rules.
 
 Both `kind = "ast"` and `kind = "command"` still work. Replace the removed
 `eslint`, `tsc`, and `go-vet` kinds with commands for installed tools.

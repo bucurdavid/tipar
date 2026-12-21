@@ -3,22 +3,21 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, ensure};
 use globset::{Candidate, GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Check, Invocation, Rule, Scope};
+use crate::model::{Check, Invocation, Requirement, Rule, Scope};
 use crate::{engines, git};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+struct Config<R, Q> {
     #[serde(default)]
     include: Vec<String>,
     #[serde(default)]
-    rules: Vec<Rule>,
-}
-
-fn read(scope: &Scope, path: &str) -> Result<Config> {
-    toml::from_str(&git::read(scope, path)?).with_context(|| format!("invalid {path}"))
+    rules: R,
+    #[serde(default)]
+    requirements: Q,
 }
 
 fn repo_relative(path: &Path) -> bool {
@@ -31,13 +30,27 @@ fn repo_relative(path: &Path) -> bool {
 pub(crate) fn list_rules() -> Result<Vec<Rule>> {
     let rules = load(&Scope::Worktree)?;
     for rule in &rules {
-        globs(rule)?;
+        let _ = matcher(&rule.id, &rule.paths, &rule.exclude)?;
     }
     Ok(rules)
 }
 
-pub(crate) fn load(scope: &Scope) -> Result<Vec<Rule>> {
-    let Config { include, mut rules } = read(scope, "tipar.toml")?;
+fn read<R, Q>(scope: &Scope, path: &str) -> Result<Config<R, Q>>
+where
+    R: DeserializeOwned + Default,
+    Q: DeserializeOwned + Default,
+{
+    toml::from_str(&git::read(scope, path)?).with_context(|| format!("invalid {path}"))
+}
+
+fn configs<R, Q>(scope: &Scope) -> Result<Vec<Config<R, Q>>>
+where
+    R: DeserializeOwned + Default,
+    Q: DeserializeOwned + Default,
+{
+    let mut main = read(scope, "tipar.toml")?;
+    let include = std::mem::take(&mut main.include);
+    let mut configs = vec![main];
     for path in include {
         ensure!(
             repo_relative(Path::new(&path)),
@@ -48,9 +61,42 @@ pub(crate) fn load(scope: &Scope) -> Result<Vec<Rule>> {
             config.include.is_empty(),
             "{path}: nested includes are not supported"
         );
-        rules.extend(config.rules);
+        configs.push(config);
     }
+    Ok(configs)
+}
 
+pub(crate) fn requirements(scope: &Scope, files: &[String]) -> Result<Vec<Requirement>> {
+    let entries: Vec<Requirement> = configs::<IgnoredAny, Vec<_>>(scope)?
+        .into_iter()
+        .flat_map(|config| config.requirements)
+        .collect();
+    let mut ids = HashSet::new();
+    for entry in &entries {
+        let id = &entry.id;
+        ensure!(!id.trim().is_empty(), "requirement id cannot be blank");
+        ensure!(ids.insert(id), "duplicate requirement id: {id}");
+        ensure!(
+            !entry.description.trim().is_empty(),
+            "{id}: description cannot be blank"
+        );
+        ensure!(!entry.paths.is_empty(), "{id}: paths cannot be empty");
+    }
+    let mut selected = Vec::new();
+    for entry in entries {
+        let matches = matcher(&entry.id, &entry.paths, &entry.exclude)?;
+        if matches!(scope, Scope::All) || files.iter().any(|file| matches(file)) {
+            selected.push(entry);
+        }
+    }
+    Ok(selected)
+}
+
+pub(crate) fn load(scope: &Scope) -> Result<Vec<Rule>> {
+    let mut rules: Vec<Rule> = configs::<Vec<_>, IgnoredAny>(scope)?
+        .into_iter()
+        .flat_map(|config| config.rules)
+        .collect();
     let mut ids = HashSet::new();
     let mut commands = HashMap::new();
     for rule in &mut rules {
@@ -125,11 +171,17 @@ fn validate(rule: &mut Rule) -> Result<()> {
     Ok(())
 }
 
-fn globs(rule: &Rule) -> Result<(GlobSet, GlobSet)> {
-    Ok((
-        glob_set(&rule.id, &rule.paths)?,
-        glob_set(&rule.id, &rule.exclude)?,
-    ))
+fn matcher(
+    id: &str,
+    paths: &[String],
+    exclude: &[String],
+) -> Result<impl Fn(&str) -> bool + use<>> {
+    let paths = glob_set(id, paths)?;
+    let exclude = glob_set(id, exclude)?;
+    Ok(move |path: &str| {
+        let candidate = Candidate::new(path);
+        paths.is_match_candidate(&candidate) && !exclude.is_match_candidate(&candidate)
+    })
 }
 
 fn glob_set(id: &str, patterns: &[String]) -> Result<GlobSet> {
@@ -171,11 +223,7 @@ pub(crate) fn build<'a>(
     let mut snapshot = None;
     for rule in rules {
         // Only this rule needs its compiled matchers. Jobs keep the selected paths.
-        let (paths, exclude) = globs(rule)?;
-        let selected = |path: &str| {
-            let candidate = Candidate::new(path);
-            paths.is_match_candidate(&candidate) && !exclude.is_match_candidate(&candidate)
-        };
+        let selected = matcher(&rule.id, &rule.paths, &rule.exclude)?;
         let mut matches: Vec<_> = changes
             .iter()
             .filter(|change| selected(&change.path))

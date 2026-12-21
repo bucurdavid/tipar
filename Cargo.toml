@@ -1,9 +1,9 @@
 [package]
 name = "tipar"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.90"
-description = "Check changed files against project rules"
+description = "Find project requirements and check changes against project rules"
 publish = false
 
 [dependencies]

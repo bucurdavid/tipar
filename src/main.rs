@@ -1,5 +1,6 @@
 mod engines;
 mod git;
+mod help;
 mod init;
 mod model;
 mod plan;
@@ -13,7 +14,7 @@ use clap::Parser;
 use serde::Serialize;
 use serde_json::json;
 
-use model::{Finding, Scope};
+use model::{Finding, Requirement, Scope};
 use plan::Job;
 use snapshot::Workspace;
 
@@ -21,10 +22,12 @@ use snapshot::Workspace;
 #[command(
     name = "tipar",
     version,
-    about = "Check changed files against project rules"
+    about = "Find project requirements and check changes against project rules",
+    after_long_help = help::ROOT
 )]
 enum Cli {
     /// Set up Tipar in this repository.
+    #[command(after_long_help = help::INIT)]
     Init {
         /// Install the pre-commit hook.
         #[arg(long)]
@@ -34,22 +37,29 @@ enum Cli {
         skill: bool,
     },
     /// List working-tree rules. Commands require {files} or {dirs} arguments, or project = true.
+    #[command(after_long_help = help::RULES)]
     Rules {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
     },
-    /// Check changed paths in the working tree and summarize the results.
-    Check {
-        /// Check the Git index. Commands use a temporary checkout if there are unstaged edits.
-        #[arg(long, conflicts_with = "all")]
-        staged: bool,
-        /// Check all files instead.
+    /// Show the project requirements for paths, or for changed paths by default.
+    #[command(after_long_help = help::CONTEXT)]
+    Context {
+        /// Files, directories, or planned files, relative to the current directory.
+        #[arg(value_name = "PATH", conflicts_with = "scope")]
+        paths: Vec<String>,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// Print JSON instead of text.
         #[arg(long)]
-        all: bool,
-        /// Check committed changes from the merge base with a local ref to HEAD.
-        #[arg(long, value_name = "ref", conflicts_with_all = ["staged", "all"])]
-        base: Option<String>,
+        json: bool,
+    },
+    /// Check changed paths in the working tree and summarize the results.
+    #[command(after_long_help = help::CHECK)]
+    Check {
+        #[command(flatten)]
+        scope: ScopeArgs,
         /// Show planned and skipped rules, selected paths, and commands without running checks.
         #[arg(long)]
         dry_run: bool,
@@ -59,6 +69,34 @@ enum Cli {
     },
 }
 
+#[derive(clap::Args)]
+#[group(id = "scope", multiple = false)]
+struct ScopeArgs {
+    /// Use staged changes from the Git index.
+    #[arg(long)]
+    staged: bool,
+    /// Cover the whole repository instead of only changes.
+    #[arg(long)]
+    all: bool,
+    /// Use committed changes from the merge base with a local ref to HEAD.
+    #[arg(long, value_name = "ref")]
+    base: Option<String>,
+}
+
+impl ScopeArgs {
+    fn resolve(&self) -> Result<Scope> {
+        Ok(if self.staged {
+            Scope::Staged
+        } else if self.all {
+            Scope::All
+        } else if let Some(reference) = &self.base {
+            git::base(reference)?
+        } else {
+            Scope::Worktree
+        })
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(&cli) {
@@ -66,7 +104,9 @@ fn main() -> ExitCode {
         Err(error) => {
             if matches!(
                 cli,
-                Cli::Rules { json: true } | Cli::Check { json: true, .. }
+                Cli::Rules { json: true }
+                    | Cli::Context { json: true, .. }
+                    | Cli::Check { json: true, .. }
             ) {
                 println!("{}", json!({"error": format!("{error:#}")}));
             } else {
@@ -78,6 +118,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<ExitCode> {
+    let prefix = match cli {
+        Cli::Context { paths, .. } if !paths.is_empty() => git::prefix()?,
+        _ => String::new(),
+    };
     std::env::set_current_dir(git::root()?)?;
     match *cli {
         Cli::Init { hook, skill } => init::run(hook, skill)?,
@@ -91,26 +135,57 @@ fn run(cli: &Cli) -> Result<ExitCode> {
                 }
             }
         }
+        Cli::Context {
+            ref paths,
+            ref scope,
+            json,
+        } => context(&prefix, paths, scope, json)?,
         Cli::Check {
-            staged,
-            all,
-            ref base,
+            ref scope,
             dry_run,
             json,
-        } => {
-            let scope = if staged {
-                Scope::Staged
-            } else if all {
-                Scope::All
-            } else if let Some(reference) = base {
-                git::base(reference)?
-            } else {
-                Scope::Worktree
-            };
-            return check(&scope, base.as_deref(), dry_run, json);
-        }
+        } => return check(&scope.resolve()?, scope.base.as_deref(), dry_run, json),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+struct ContextReport<'a> {
+    scope: &'static str,
+    requirements: &'a [Requirement],
+}
+
+fn context(prefix: &str, paths: &[String], scope: &ScopeArgs, json: bool) -> Result<()> {
+    let scope = scope.resolve()?;
+    let (label, files) = if !paths.is_empty() {
+        ("paths", git::expand(prefix, paths)?)
+    } else if scope == Scope::All {
+        (scope.label(), Vec::new())
+    } else {
+        let changes = git::changes(&scope)?;
+        (
+            scope.label(),
+            changes.into_iter().map(|change| change.path).collect(),
+        )
+    };
+    let requirements = plan::requirements(&scope, &files)?;
+    if json {
+        let report = ContextReport {
+            scope: label,
+            requirements: &requirements,
+        };
+        println!("{}", serde_json::to_string(&report)?);
+    } else if requirements.is_empty() {
+        println!("No matching requirements.");
+    } else {
+        for (index, requirement) in requirements.iter().enumerate() {
+            if index > 0 {
+                println!();
+            }
+            println!("{}\n{}", requirement.id, requirement.description.trim_end());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

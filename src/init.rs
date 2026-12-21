@@ -15,13 +15,21 @@ fn regular_file(path: &str) -> Result<bool> {
     }
 }
 
-const STARTER: &str = r#"# Set paths relative to the Git root and choose a project command.
+const STARTER: &str = r#"# Set paths relative to the Git root. Uncomment and edit what you need.
+
+# Rules run in `tipar check`. See `tipar help rules`.
+# For a project-wide command, replace the args line with project = true.
 # [[rules]]
 # id = "check"
 # paths = ["**/*"]
 # program = "your-command"
 # args = ["{files}"] # Use "{dirs}" for directories.
-# For a project-wide command, replace the args line with project = true.
+
+# Requirements appear in `tipar context`. See `tipar help context`.
+# [[requirements]]
+# id = "decision"
+# paths = ["src/**/*"]
+# description = "State the decision and the reason for it."
 "#;
 
 fn check_hook_location() -> Result<()> {
@@ -83,7 +91,7 @@ pub fn run(hook: bool, skill: bool) -> Result<()> {
         println!("Kept the existing tipar.toml.");
     } else {
         install("tipar.toml", STARTER)?;
-        println!("Created tipar.toml. Uncomment and edit the example to enable a check.");
+        println!("Created tipar.toml. Uncomment and edit the examples you need.");
     }
     if hook {
         directory(".git/hooks")?;

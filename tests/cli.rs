@@ -60,6 +60,40 @@ impl Repo {
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"))
     }
 
+    fn context(&self, args: &[&str], status: i32) -> Value {
+        self.context_in("", args, status)
+    }
+
+    fn context_in(&self, dir: &str, args: &[&str], status: i32) -> Value {
+        let output = self
+            .command(TIPAR)
+            .current_dir(self.0.path().join(dir))
+            .args(["context", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "context {args:?} in {dir:?}: {output:?}"
+        );
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{e}: context {args:?} in {dir:?}: {output:?}"))
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "-A"]);
+        self.git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ]);
+    }
+
     fn write(&self, name: &str, text: &str) {
         let path = self.0.path().join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -71,6 +105,20 @@ impl Repo {
     }
 }
 
+/// A valid requirement. `paths` is a TOML array.
+fn requirement(id: &str, paths: &str) -> String {
+    format!("[[requirements]]\nid = '{id}'\npaths = {paths}\ndescription = 'About {id}'\n")
+}
+
+fn ids(context: &Value) -> Vec<&str> {
+    context["requirements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no requirements: {context}"))
+        .iter()
+        .map(|requirement| requirement["id"].as_str().unwrap())
+        .collect()
+}
+
 #[test]
 fn init_installs_only_requested_files_and_preserves_edits() {
     let repo = Repo::new();
@@ -80,6 +128,8 @@ fn init_installs_only_requested_files_and_preserves_edits() {
     assert!(!repo.0.path().join(hook).exists());
     assert!(!repo.0.path().join(skill).exists());
     assert!(repo.read("tipar.toml").contains("# [[rules]]"));
+    assert!(repo.read("tipar.toml").contains("# [[requirements]]"));
+    assert!(ids(&repo.context(&["--all"], 0)).is_empty());
     assert_eq!(repo.tipar(&["rules"], 0), "");
     assert_eq!(repo.check(&[], 0)["jobs"], json!([]));
     assert_eq!(repo.check(&[], 0)["results"], json!([]));
@@ -90,6 +140,8 @@ fn init_installs_only_requested_files_and_preserves_edits() {
     repo.tipar(&init, 0);
     assert_eq!(repo.read("tipar.toml"), "# custom rules\n");
     assert!(repo.read(skill).contains("tipar"));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("SKILL.md");
+    assert_eq!(repo.read(skill), fs::read_to_string(source).unwrap());
     assert!(repo.read(hook).contains("--staged"));
 
     repo.write(hook, "# custom hook\n");
@@ -1382,4 +1434,607 @@ args = ["{files}"]
             .unwrap()
             .contains("timed out")
     );
+}
+
+#[test]
+fn context_paths_select_requirements_for_files_directories_and_planned_files() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        &[
+            "include = ['policy.toml']\n",
+            &requirement("src", "['src/**']"),
+            &requirement("old", "['src-old/**']"),
+            &requirement("tracked", "['src/billing/tracked.ts']"),
+            &requirement("untracked", "['src/billing/new.ts']"),
+            &requirement("ignored", "['src/billing/debug.log']"),
+            &requirement("planned", "['src/planned.ts']"),
+            &requirement("handwritten", "['src/**']\nexclude = ['src/gen/**']"),
+            &requirement("route", r"['app/\[id\]/**']"),
+            &requirement("lookalike", "['app/i/**']"),
+            &requirement("colon", "[':x/**']"),
+            &requirement("deleted", "['gone/file.js']"),
+        ]
+        .concat(),
+    );
+    repo.write(
+        "policy.toml",
+        &[
+            requirement("docs", "['docs/**']"),
+            requirement("typescript", "['**/*.ts']"),
+        ]
+        .concat(),
+    );
+    repo.write(".gitignore", "*.log\n");
+    for path in [
+        "src/billing/tracked.ts",
+        "src/billing/new.ts",
+        "src/billing/debug.log",
+        "src/gen/out.js",
+        "src-old/a.js",
+        "app/[id]/page.js",
+        "app/i/page.js",
+        ":x/a.js",
+        "docs/guide.md",
+        "gone/file.js",
+    ] {
+        repo.write(path, "");
+    }
+    repo.git(&["add", "src/billing/tracked.ts", "gone/file.js"]);
+    fs::remove_file(repo.0.path().join("gone/file.js")).unwrap();
+
+    let in_src: &[&str] = &["src", "tracked", "untracked", "handwritten", "typescript"];
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "",
+            &["src/planned.ts"],
+            &["src", "planned", "handwritten", "typescript"],
+        ),
+        (
+            "",
+            &["./src/billing/tracked.ts"],
+            &["src", "tracked", "handwritten", "typescript"],
+        ),
+        // Naming an ignored file selects it. Naming its directory does not.
+        (
+            "",
+            &["src/billing/debug.log"],
+            &["src", "ignored", "handwritten"],
+        ),
+        ("", &["src"], in_src),
+        ("", &["src/"], in_src),
+        ("", &["src/gen"], &["src"]),
+        ("", &["src/gen/planned.js"], &["src"]),
+        ("", &["app/[id]"], &["route"]),
+        ("", &["app/[id]/planned.js"], &["route"]),
+        ("", &[":x"], &["colon"]),
+        ("", &["gone"], &["deleted"]),
+        ("", &["docs", "docs/guide.md", "src-old"], &["old", "docs"]),
+        (
+            "",
+            &["docs/a.ts", "src-old/b.ts"],
+            &["old", "docs", "typescript"],
+        ),
+        (
+            "",
+            &["."],
+            &[
+                "src",
+                "old",
+                "tracked",
+                "untracked",
+                "handwritten",
+                "route",
+                "lookalike",
+                "colon",
+                "deleted",
+                "docs",
+                "typescript",
+            ],
+        ),
+        ("", &["unrelated.txt"], &[]),
+        (
+            "src/billing",
+            &["tracked.ts"],
+            &["src", "tracked", "handwritten", "typescript"],
+        ),
+        ("src/billing", &["."], in_src),
+        ("src/billing", &["docs/guide.md"], &["src", "handwritten"]),
+    ];
+    for (dir, paths, expected) in cases {
+        let context = repo.context_in(dir, paths, 0);
+        assert_eq!(context["scope"], "paths");
+        assert_eq!(ids(&context), *expected, "{paths:?} in {dir:?}");
+    }
+}
+
+#[test]
+fn inherited_literal_pathspecs_reach_project_commands_but_not_context() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        &[
+            r#"
+[[rules]]
+id = "environment"
+paths = ["view/**"]
+program = "sh"
+args = ["-c", 'test "$GIT_LITERAL_PATHSPECS" = 1']
+project = true
+
+"#,
+            &requirement("view", r"['view/\[id\]/**']"),
+            &requirement("decoy", r"[':(literal)view/\[id\]/**']"),
+        ]
+        .concat(),
+    );
+    repo.write("view/[id]/page.ts", "");
+    repo.write(":(literal)view/[id]/page.ts", "");
+    let run = |args: &[&str]| -> Value {
+        let output = repo
+            .command(TIPAR)
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    assert_eq!(ids(&run(&["context", "--json", "view/[id]"])), ["view"]);
+    assert_eq!(run(&["check", "--json"])["results"][0]["status"], "passed");
+}
+
+#[test]
+fn context_rejects_paths_it_cannot_place_in_the_repository() {
+    let repo = Repo::new();
+    repo.write("tipar.toml", &requirement("everything", "['**']"));
+    repo.write("src/app.ts", "");
+    for (target, link) in [
+        ("src", "link"),
+        ("src/app.ts", "link.ts"),
+        ("absent", "dangling"),
+    ] {
+        repo.run("ln", &["-s", target, link], 0);
+    }
+    fs::create_dir(repo.0.path().join("empty")).unwrap();
+    repo.write(".gitignore", "*.log\n");
+    repo.write("logs/debug.log", "");
+    repo.git(&["init", "-q", "--template=", "nested"]);
+    repo.write("nested/app.ts", "");
+    repo.git(&[
+        "-C",
+        "nested",
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    ]);
+    let absolute = repo.0.path().join("src/app.ts");
+    for path in [
+        "",
+        absolute.to_str().unwrap(),
+        "..",
+        "../outside.ts",
+        "src/../src/app.ts",
+        ".git",
+        ".git/config",
+        ".GIT/config",
+        "src/.git/config",
+        "link",
+        "link/app.ts",
+        "link/planned.ts",
+        "link.ts",
+        "dangling",
+        "planned/",
+        "src/app.ts/",
+        "empty",
+        "logs",
+        "nested",
+    ] {
+        // A valid path next to it must not hide the mistake.
+        for paths in [&[path][..], &["src", path]] {
+            let result = repo.context(paths, 2);
+            assert!(
+                result["error"].as_str().is_some_and(|e| !e.is_empty()),
+                "{paths:?}: {result}"
+            );
+        }
+    }
+    assert_eq!(ids(&repo.context(&["empty/planned.ts"], 0)), ["everything"]);
+    repo.context_in("src", &["../src/app.ts"], 2);
+
+    for path in ["planned/", "empty", "logs", "nested"] {
+        let output = repo.output(TIPAR, &["context", path], 2);
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains(path) && error.contains("paths of the"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn context_defaults_to_worktree_changes_including_deletions_and_renames() {
+    let repo = Repo::new();
+    let config: String = ["added", "removed", "before", "after", "kept"]
+        .iter()
+        .map(|id| requirement(id, &format!("['{id}.ts']")))
+        .collect();
+    repo.write("tipar.toml", &config);
+    for path in ["removed.ts", "before.ts", "kept.ts", "sub/file.ts"] {
+        repo.write(path, "same content\n");
+    }
+    repo.commit();
+    assert_eq!(
+        repo.context(&[], 0),
+        json!({"scope": "worktree", "requirements": []})
+    );
+
+    repo.write("added.ts", "");
+    fs::remove_file(repo.0.path().join("removed.ts")).unwrap();
+    repo.git(&["mv", "before.ts", "after.ts"]);
+    for dir in ["", "sub"] {
+        let context = repo.context_in(dir, &[], 0);
+        assert_eq!(context["scope"], "worktree");
+        assert_eq!(ids(&context), ["added", "removed", "before", "after"]);
+    }
+}
+
+#[test]
+fn context_staged_reads_config_includes_and_paths_from_the_index() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        &format!(
+            "include = ['policy.toml']\n{}",
+            requirement("main", "['staged.ts']")
+        ),
+    );
+    repo.write(
+        "policy.toml",
+        &[
+            requirement("included", "['staged.ts']"),
+            requirement("unstaged", "['unstaged.ts']"),
+        ]
+        .concat(),
+    );
+    repo.write("staged.ts", "");
+    repo.git(&["add", "."]);
+    repo.write("unstaged.ts", "");
+    repo.write("tipar.toml", "invalid toml");
+    for path in ["policy.toml", "staged.ts"] {
+        fs::remove_file(repo.0.path().join(path)).unwrap();
+    }
+
+    let context = repo.context(&["--staged"], 0);
+    assert_eq!(context["scope"], "staged");
+    assert_eq!(ids(&context), ["main", "included"]);
+    repo.context(&[], 2);
+}
+
+#[test]
+fn context_base_reads_commits_since_the_merge_base() {
+    let repo = Repo::new();
+    repo.write("tipar.toml", "include = ['policy.toml']\n");
+    let policy: String = ["topic", "removed", "upstream", "local"]
+        .iter()
+        .map(|id| requirement(id, &format!("['{id}.ts']")))
+        .collect();
+    repo.write("policy.toml", &policy);
+    repo.write("removed.ts", "");
+    repo.commit();
+    repo.git(&["branch", "topic"]);
+    repo.write("upstream.ts", "");
+    repo.commit();
+    repo.git(&["branch", "upstream"]);
+    repo.git(&["switch", "-q", "topic"]);
+    repo.write("topic.ts", "");
+    fs::remove_file(repo.0.path().join("removed.ts")).unwrap();
+    repo.commit();
+
+    repo.write("local.ts", "");
+    repo.write("policy.toml", "invalid toml");
+    repo.git(&["add", "."]);
+    repo.write("tipar.toml", "invalid toml");
+    let context = repo.context(&["--base", "upstream"], 0);
+    assert_eq!(context["scope"], "base");
+    assert_eq!(ids(&context), ["topic", "removed"]);
+
+    let missing = repo.context(&["--base", "no-such-ref"], 2);
+    assert!(missing["error"].is_string(), "{missing}");
+}
+
+#[test]
+fn context_all_lists_requirements_that_match_no_file() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        &[
+            requirement("future", "['planned/**']"),
+            requirement("partial", "['absent/**', '*.md']\nexclude = ['README.md']"),
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        repo.context(&["--all"], 0),
+        json!({"scope": "all", "requirements": [
+            {"id": "future", "paths": ["planned/**"], "description": "About future"},
+            {
+                "id": "partial",
+                "paths": ["absent/**", "*.md"],
+                "exclude": ["README.md"],
+                "description": "About partial"
+            }
+        ]})
+    );
+}
+
+#[test]
+fn context_accepts_either_paths_or_one_scope() {
+    let repo = Repo::new();
+    repo.write("tipar.toml", "");
+    let cases: &[&[&str]] = &[
+        &["a.ts", "--staged"],
+        &["a.ts", "--all"],
+        &["a.ts", "--base", "HEAD"],
+        &["--staged", "--all"],
+        &["--staged", "--base", "HEAD"],
+        &["--all", "--base", "HEAD"],
+    ];
+    for flags in cases {
+        let args = [&["context", "--json"][..], flags].concat();
+        let output = repo.output(TIPAR, &args, 2);
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("cannot be used with"), "{flags:?}: {error}");
+    }
+}
+
+#[test]
+fn requirements_never_change_check_or_rules() {
+    let repo = Repo::new();
+    let rules = r#"
+[[rules]]
+id = "blocked"
+kind = "forbid"
+paths = ["input"]
+fix = "Remove the input"
+
+[[rules]]
+id = "passes"
+paths = ["input"]
+program = "true"
+project = true
+
+[[rules]]
+id = "unmatched"
+kind = "forbid"
+paths = ["absent"]
+"#;
+    let main = |extra: &str| format!("include = ['policy.toml']\n{extra}\n{rules}");
+    repo.write("start", "");
+    repo.commit();
+    repo.git(&["branch", "start"]);
+    let observe = |config: &str, policy: &str| -> Vec<Output> {
+        repo.write("tipar.toml", config);
+        repo.write("policy.toml", policy);
+        // --base reads the commit. The other scopes need a change after it.
+        repo.write("input", "committed");
+        repo.commit();
+        repo.write("input", "staged");
+        repo.git(&["add", "."]);
+        let commands: [(&[&str], i32); 12] = [
+            (&["check"], 1),
+            (&["check", "--json"], 1),
+            (&["check", "--all"], 1),
+            (&["check", "--all", "--json"], 1),
+            (&["check", "--staged"], 1),
+            (&["check", "--staged", "--json"], 1),
+            (&["check", "--base", "start"], 1),
+            (&["check", "--base", "start", "--json"], 1),
+            (&["check", "--dry-run"], 0),
+            (&["check", "--dry-run", "--json"], 0),
+            (&["rules"], 0),
+            (&["rules", "--json"], 0),
+        ];
+        commands
+            .iter()
+            .map(|(args, status)| repo.output(TIPAR, args, *status))
+            .collect()
+    };
+    let baseline = observe(&main(""), "");
+
+    let valid = requirement("input-notes", "['input']");
+    for (requirements, context_status) in [
+        (valid.as_str(), 0),
+        ("requirements = 'none'", 2),
+        ("requirements = [1]", 2),
+        ("[requirements]\nid = 1", 2),
+        (&*requirement("bad-glob", "['[']"), 2),
+        (&*requirement("wrong-type", "'input'"), 2),
+        (&*valid.replace("About input-notes", " "), 2),
+        (&*format!("{valid}{valid}"), 2),
+    ] {
+        for (config, policy) in [(main(requirements), ""), (main(""), requirements)] {
+            assert_eq!(observe(&config, policy), baseline, "{config}\n{policy}");
+            repo.context(&["input"], context_status);
+        }
+    }
+
+    repo.write("tipar.toml", &valid);
+    assert_eq!(repo.tipar(&["check"], 0), "No rules configured.\n");
+    assert_eq!(repo.tipar(&["rules"], 0), "");
+}
+
+#[test]
+fn context_neither_validates_nor_runs_rules() {
+    let repo = Repo::new();
+    let notes = requirement("notes", "['input']");
+    repo.write("input", "");
+    for rules in [
+        "rules = 5",
+        "[[rules]]",
+        "[[rules]]\nid = 1\npaths = 'input'",
+        "[[rules]]\nid = 'bad'\npaths = ['[']\nkind = 'unknown'",
+        "[[rules]]\nid = 'bad'\npaths = ['input']\npattern = 'a()'\nprogram = 'b'",
+        "[[rules]]\nid = 'run'\npaths = ['**']\nprogram = 'touch'\nargs = ['ran']\nproject = true",
+    ] {
+        for (config, policy) in [(rules, ""), ("", rules)] {
+            repo.write(
+                "tipar.toml",
+                &format!("include = ['policy.toml']\n{config}\n{notes}"),
+            );
+            repo.write("policy.toml", policy);
+            repo.git(&["add", "."]);
+            for args in [&["input"], &["--staged"], &["--all"]] {
+                assert_eq!(ids(&repo.context(args, 0)), ["notes"], "{rules}");
+            }
+            assert_eq!(ids(&repo.context(&[], 0)), ["notes"], "{rules}");
+        }
+    }
+    assert!(!repo.0.path().join("ran").exists());
+    // The last rule is valid, so the marker would have appeared had it run.
+    repo.check(&[], 0);
+    assert!(repo.0.path().join("ran").exists());
+}
+
+#[test]
+fn broken_config_files_fail_every_command() {
+    let repo = Repo::new();
+    let include = "include = ['policy.toml']";
+    for (config, policy) in [
+        ("invalid toml", ""),
+        ("requirement = []", ""),
+        (include, "invalid toml"),
+        (include, "other = 1"),
+        (include, "include = ['nested.toml']"),
+        ("include = ['absent.toml']", ""),
+        ("include = ['../policy.toml']", ""),
+    ] {
+        repo.write("tipar.toml", config);
+        repo.write("policy.toml", policy);
+        for args in [
+            &["check", "--json"][..],
+            &["rules", "--json"],
+            &["context", "--json"],
+            &["context", "--json", "--all"],
+            &["context", "--json", "input"],
+        ] {
+            let result: Value = serde_json::from_str(&repo.tipar(args, 2)).unwrap();
+            assert!(
+                result["error"].is_string(),
+                "{args:?} {config} {policy}: {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_requirements_fail_context_even_without_matches() {
+    let repo = Repo::new();
+    let valid = requirement("notes", "['absent/**']");
+    let include = format!("include = ['policy.toml']\n{valid}");
+    for (config, policy, expected) in [
+        (&*requirement(" ", "['absent']"), "", "blank"),
+        (&*requirement("bad", "[]"), "", "paths"),
+        (&*valid.replace("About notes", " "), "", "blank"),
+        (&*valid.replace("description", "summary"), "", "summary"),
+        (&*format!("{valid}fix = 'Edit it'"), "", "fix"),
+        (
+            "[[requirements]]\nid = 'a'\npaths = ['b']",
+            "",
+            "description",
+        ),
+        (&*requirement("bad", "['absent', '[']"), "", "glob"),
+        (&*requirement("bad", "['../outside']"), "", "../outside"),
+        (
+            &*requirement("bad", "['absent']\nexclude = ['[']"),
+            "",
+            "glob",
+        ),
+        (&*format!("{valid}{valid}"), "", "notes"),
+        (&*include, &*valid, "notes"),
+        (&*include, &*requirement("bad", "['[']"), "glob"),
+    ] {
+        repo.write("tipar.toml", config);
+        repo.write("policy.toml", policy);
+        for args in [&["unrelated.ts"], &["--all"]] {
+            let result = repo.context(args, 2);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(expected)),
+                "expected {expected:?} for {config}\n{policy}: {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn context_text_shows_ids_and_full_descriptions() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        r#"
+[[requirements]]
+id = "money"
+paths = ["src/billing/**"]
+description = """
+Store amounts in cents.
+
+  - Round once, at the end.
+See docs/money.md.
+"""
+
+[[requirements]]
+id = "tests"
+paths = ["src/**"]
+description = "Cover every branch."
+"#,
+    );
+    assert_eq!(
+        repo.tipar(&["context", "src/billing/invoice.ts"], 0),
+        "money\nStore amounts in cents.\n\n  - Round once, at the end.\nSee docs/money.md.\n\n\
+         tests\nCover every branch.\n"
+    );
+    assert_eq!(
+        repo.tipar(&["context", "README.md"], 0),
+        "No matching requirements.\n"
+    );
+    assert_eq!(
+        repo.context(&["README.md"], 0),
+        json!({"scope": "paths", "requirements": []})
+    );
+}
+
+#[test]
+fn help_works_outside_a_repository() {
+    // The other fixtures live under target, which is inside Tipar's own repository.
+    let dir = TempDir::new().unwrap();
+    let run = |args: &[&str], status: i32| {
+        let output = Command::new(TIPAR)
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["rules"], 2);
+    assert_eq!(run(&["help"], 0), run(&["--help"], 0));
+    for command in ["init", "rules", "context", "check"] {
+        let help = run(&["help", command], 0);
+        assert_eq!(help, run(&[command, "--help"], 0));
+        let short = run(&[command, "-h"], 0);
+        assert!(short.len() < help.len(), "{command}: {short}");
+    }
+    assert!(run(&["help", "context"], 0).contains("[[requirements]]"));
 }
