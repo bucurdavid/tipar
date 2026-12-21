@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
@@ -20,15 +20,76 @@ struct Snapshot {
 }
 
 impl Workspace {
-    pub(crate) fn prepare(scope: &Scope, commands: &[&Invocation]) -> Result<Self> {
+    pub(crate) fn prepare(scope: &Scope, jobs: &mut [crate::plan::Job<'_>]) -> Result<Self> {
         let repo = env::current_dir()?.canonicalize()?;
-        if commands.is_empty() || git::is_clean(scope)? {
-            return Ok(Self {
-                root: repo,
+        let workspace = if git::is_clean(scope)? {
+            Self {
+                root: repo.clone(),
                 snapshot: None,
-            });
-        }
+            }
+        } else {
+            Self::checkout(scope)?
+        };
 
+        let mut requests = BTreeMap::<PathBuf, Vec<usize>>::new();
+        for (index, job) in jobs.iter_mut().enumerate() {
+            let (Some(invocation), None) = (&job.invocation, &job.error) else {
+                continue;
+            };
+            match workspace.links(&repo, invocation).with_context(|| {
+                format!(
+                    "prepare {} in {}",
+                    invocation.program.display(),
+                    invocation.cwd.display()
+                )
+            }) {
+                Ok(paths) => {
+                    for path in paths {
+                        requests.entry(path).or_default().push(index);
+                    }
+                }
+                Err(error) => job.error = Some(format!("{error:#}")),
+            }
+        }
+        let mut mounted = BTreeSet::new();
+        for (path, owners) in requests {
+            if path
+                .ancestors()
+                .skip(1)
+                .any(|parent| mounted.contains(parent))
+            {
+                continue;
+            }
+            if let Err(error) = workspace.mount(&repo, &path) {
+                for owner in owners {
+                    jobs[owner].error = Some(format!("link {}: {error:#}", path.display()));
+                }
+            } else {
+                mounted.insert(path);
+            }
+        }
+        Ok(workspace)
+    }
+
+    fn mount(&self, repo: &Path, path: &Path) -> Result<()> {
+        // A case-insensitive filesystem can alias an earlier mount.
+        ensure!(
+            !path
+                .ancestors()
+                .skip(1)
+                .any(|parent| self.root.join(parent).is_symlink()),
+            "unsafe snapshot dependency path"
+        );
+        let link = self.root.join(path);
+        fs::create_dir_all(link.parent().context("missing dependency parent")?)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(repo.join(path), &link)?;
+        #[cfg(not(unix))]
+        anyhow::bail!("snapshot dependency links require Unix");
+        Ok(())
+    }
+
+    fn checkout(scope: &Scope) -> Result<Self> {
         let snapshot = Snapshot {
             dir: tempfile::tempdir()?,
             git_vars: git::git(&["rev-parse", "--local-env-vars"])?,
@@ -53,27 +114,70 @@ impl Workspace {
         snapshot.git(&["checkout-index", "-a", "-u"])?;
         check_symlinks(&root, &root)?;
 
-        let links = snapshot.links(&repo, &root, commands)?;
-        for path in &links {
-            if path
-                .ancestors()
-                .skip(1)
-                .any(|parent| links.contains(parent))
-            {
-                continue;
-            }
-            let link = root.join(path);
-            fs::create_dir_all(link.parent().context("missing dependency parent")?)?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(repo.join(path), &link)
-                .with_context(|| format!("link ignored path {}", path.display()))?;
-            #[cfg(not(unix))]
-            anyhow::bail!("snapshot dependency links require Unix");
-        }
         Ok(Self {
             root,
             snapshot: Some(snapshot),
         })
+    }
+
+    fn links(&self, repo: &Path, invocation: &Invocation) -> Result<BTreeSet<PathBuf>> {
+        let cwd = resolve_cwd(&self.root, &invocation.cwd)?;
+        let mut links = BTreeSet::new();
+        for dependency in &invocation.dependencies {
+            let path: PathBuf = dependency.components().collect();
+            let source = repo.join(&path);
+            ensure!(
+                !path
+                    .ancestors()
+                    .any(|prefix| repo.join(prefix).is_symlink())
+                    && source.is_dir(),
+                "expected a dependency directory at {}",
+                path.display()
+            );
+            if let Some(snapshot) = &self.snapshot {
+                snapshot
+                    .check_ignored(repo, &self.root, &path)
+                    .with_context(|| format!("check dependency {}", path.display()))?;
+                links.insert(path);
+            }
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return Ok(links);
+        };
+        let Some(path) = relative_program(cwd.strip_prefix(&self.root)?, &invocation.program)?
+        else {
+            return Ok(links);
+        };
+        let target = self.root.join(&path);
+        let tracked = target
+            .try_exists()
+            .with_context(|| format!("inspect program {}", path.display()))?;
+        let source = if tracked { target } else { repo.join(&path) };
+        let metadata = source
+            .metadata()
+            .with_context(|| format!("inspect program {}", path.display()))?;
+        ensure!(metadata.is_file(), "{} is not a file", path.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                metadata.permissions().mode() & 0o111 != 0,
+                "{} is not executable",
+                path.display()
+            );
+        }
+        if !tracked {
+            snapshot.check_ignored(repo, &self.root, &path)?;
+            if source.is_symlink() {
+                let resolved = source.canonicalize()?;
+                let target = resolved.strip_prefix(repo).with_context(|| {
+                    format!("{} resolves outside the repository", path.display())
+                })?;
+                snapshot.check_ignored(repo, &self.root, target)?;
+            }
+            links.insert(path);
+        }
+        Ok(links)
     }
 
     pub(crate) fn command(&self, invocation: &Invocation) -> Result<Command> {
@@ -136,58 +240,6 @@ impl Snapshot {
         Ok(output.status.success())
     }
 
-    // Validate every request against the untouched checkout, even when another
-    // command already requested a parent directory.
-    fn links(
-        &self,
-        repo: &Path,
-        root: &Path,
-        commands: &[&Invocation],
-    ) -> Result<BTreeSet<PathBuf>> {
-        let mut links = BTreeSet::new();
-        for invocation in commands {
-            for dependency in &invocation.dependencies {
-                let path: PathBuf = dependency.components().collect();
-                let source = repo.join(&path);
-                ensure!(
-                    !source.is_symlink() && source.is_dir(),
-                    "expected a dependency directory at {}",
-                    path.display()
-                );
-                links.insert(path);
-            }
-            let Some(path) = relative_program(root, invocation)? else {
-                continue;
-            };
-            let source = repo.join(&path);
-            if root.join(&path).try_exists()? || !source.is_file() {
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                ensure!(
-                    source.metadata()?.permissions().mode() & 0o111 != 0,
-                    "{} is not executable",
-                    path.display()
-                );
-            }
-            links.insert(path);
-        }
-        for path in &links {
-            let source = repo.join(path);
-            self.check_ignored(repo, root, path)?;
-            if source.is_symlink() {
-                let resolved = source.canonicalize()?;
-                let target = resolved.strip_prefix(repo).with_context(|| {
-                    format!("{} resolves outside the repository", path.display())
-                })?;
-                self.check_ignored(repo, root, target)?;
-            }
-        }
-        Ok(links)
-    }
-
     fn check_ignored(&self, repo: &Path, root: &Path, relative: &Path) -> Result<()> {
         let path = relative.to_str().context("non-UTF-8 dependency path")?;
         let mut prefix = PathBuf::new();
@@ -222,13 +274,10 @@ impl Snapshot {
     }
 }
 
-fn relative_program(root: &Path, invocation: &Invocation) -> Result<Option<PathBuf>> {
-    let program = &invocation.program;
+fn relative_program(mut base: &Path, program: &Path) -> Result<Option<PathBuf>> {
     if program.is_absolute() || program.components().count() < 2 {
         return Ok(None);
     }
-    let cwd = resolve_cwd(root, &invocation.cwd)?;
-    let mut base = cwd.strip_prefix(root)?;
     let mut tail = program.strip_prefix(".").unwrap_or(program);
     while let Ok(rest) = tail.strip_prefix("..") {
         base = base.parent().context("program escapes the repository")?;
@@ -253,6 +302,7 @@ fn resolve_cwd(root: &Path, path: &Path) -> Result<PathBuf> {
         "cwd {} resolves outside the repository",
         path.display()
     );
+    ensure!(cwd.is_dir(), "cwd {} is not a directory", path.display());
     Ok(cwd)
 }
 

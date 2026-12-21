@@ -1,0 +1,29 @@
+[[rules]]
+id = "no-unwrap"
+paths = ["src/**/*.rs"]
+pattern = '$VALUE.unwrap()'
+fix = "Add context to the error and propagate it with `?`, or handle the missing value or error explicitly."
+
+[[rules]]
+id = "fmt"
+paths = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml"]
+program = "cargo"
+args = ["fmt", "--all", "--", "--check"]
+project = true
+timeout = 120
+
+[[rules]]
+id = "clippy"
+paths = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml", "Cargo.lock"]
+program = "cargo"
+args = ["clippy", "--locked", "--all-targets", "--all-features", "--", "-D", "warnings"]
+project = true
+timeout = 600
+
+[[rules]]
+id = "test"
+paths = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml", "Cargo.lock"]
+program = "cargo"
+args = ["test", "--locked", "--all-targets"]
+project = true
+timeout = 600

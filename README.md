@@ -68,13 +68,14 @@ files and invalid patterns fail the check. Findings include the file, line, and 
 
 Use `program` instead of `pattern` to run a command once per matching rule.
 Set `cwd` relative to the root or omit it to run at the root.
-Choose a command that uses the files or directories Tipar passes in `args`.
-Scripts that ask Git for changes again can silently skip files in a temporary checkout.
+Have scripts use the paths Tipar passes in `args`. Don't ask Git for changes
+again. A temporary checkout has no `.git`, so a script can silently skip files.
 Combine paths if two rules use the same command, arguments, and working directory.
 
 Only command rules accept `timeout`. Set it to a positive integer in seconds.
 The default is 60 seconds. Commands require Unix process groups. On timeout,
 Tipar stops the group, reports the rule, and exits with code `2`.
+Ctrl-C stops the running command's process group and cleans up the temporary checkout.
 
 Tipar passes arguments literally without a shell. Two whole arguments have special meanings:
 
@@ -85,14 +86,15 @@ Both lists are sorted and relative to `cwd`. Matched paths must be under `cwd`
 when you use either argument. `{files}` skips deletions, even alongside `{dirs}`.
 With `{dirs}` alone, a deletion counts only if another matching file remains
 directly in that directory in the selected snapshot. Excluded files don't count.
+If only deletions match, Tipar skips `pattern`, `kind = "forbid"`, and `{files}` rules.
 A rename counts as a deletion and an addition.
 
-For a project-wide command, set `project = true` instead of passing either
-path argument. Any matching change, including a deletion, triggers one run.
+Set `project = true` only if the command should check the whole project.
+Omit both path arguments. Any matching change, including a deletion, triggers one run.
 Tipar passes only the arguments you specify. You can omit `args` in this mode.
 
 Use `kind = "forbid"` to report matching paths without a command.
-It ignores deletions.
+
 To share rules, put `include = ["rules/shared.toml"]` before the first `[[rules]]`.
 Included files must be local and cannot include other files.
 
@@ -102,7 +104,8 @@ When upgrading from v0.2, update commands that lack a whole `{files}` or `{dirs}
 argument. Add one or both if the tool accepts paths. Otherwise, set
 `project = true` if the command should run project-wide. Pass a flag and
 its input separately, as in `args = ["--input", "{files}"]`. Tipar rejects
-commands that declare both modes or neither, even when no paths match.
+`{files}` or `{dirs}` anywhere inside a larger argument, even with `project = true`.
+It also rejects commands that declare both modes or neither, even when no paths match.
 Run `tipar rules` to validate the configuration.
 
 Both `kind = "ast"` and `kind = "command"` still work. Replace the removed
@@ -139,10 +142,16 @@ Warnings alone do not block a commit.
   with `<ref>`. It reads the config, includes, and inputs from `HEAD` only.
   The ref and history must exist locally. Tipar never fetches.
 
-In any scope, `--dry-run` previews selected paths, commands, and working
-directories without preparing a checkout or running checks.
+In any scope, `--dry-run` lists every rule in configuration order, including
+skips, selected paths, commands, and working directories. It doesn't prepare
+a checkout or run checks.
 
 ### Read results
+
+Tipar prints failures and errors as they occur, with fixes when available.
+It groups passes and routine skips into counts and explains other skips
+individually. If Tipar can't use a rule's `cwd` or prepare its dependencies,
+it reports an error for that rule and continues with independent checks.
 
 `tipar check --json` returns `{scope, dry_run, jobs, results, diagnostics}`.
 Configuration and other global errors return `{error}`. Each rule has one
@@ -179,6 +188,17 @@ command but does not sandbox commands or undo their changes.
 ### Exit codes
 
 Tipar reports failed commands' stdout and stderr without parsing them.
+Tipar exits with `130` when interrupted during a command.
 Exit code `2` means a global error or any rule with status `error`.
 Otherwise, any `failed` result gives `1`. All other outcomes give `0`,
 including successful previews, no matches, and no configured rules.
+
+## Contribute to Tipar
+
+Run this repository's [checks](tipar.toml) without installing Tipar:
+
+```sh
+cargo build --release --locked
+target/release/tipar check
+target/release/tipar check --all
+```

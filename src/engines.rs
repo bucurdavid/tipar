@@ -1,5 +1,6 @@
-use std::collections::{BTreeSet, HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow, ensure};
 
@@ -10,7 +11,7 @@ use crate::git;
 use crate::model::{Check, Finding, Invocation, Scope};
 use crate::snapshot::Workspace;
 
-pub(crate) fn prepare(check: &Check, files: &[String]) -> Result<Option<Invocation>> {
+pub(crate) fn prepare(check: &Check, files: &[&str]) -> Result<Option<Invocation>> {
     let Check::Command {
         cwd,
         program,
@@ -62,7 +63,7 @@ fn relative<'a>(cwd: &Path, file: &'a str) -> Result<&'a Path> {
         .with_context(|| format!("{file} is not under cwd {}", cwd.display()))
 }
 
-fn file_args(cwd: &Path, files: &[String]) -> Result<Vec<String>> {
+fn file_args(cwd: &Path, files: &[&str]) -> Result<Vec<String>> {
     files
         .iter()
         .map(|file| {
@@ -72,27 +73,89 @@ fn file_args(cwd: &Path, files: &[String]) -> Result<Vec<String>> {
         .collect()
 }
 
-pub(crate) fn run(
-    check: &Check,
-    files: &[String],
+pub(crate) fn builtins(
     scope: &Scope,
-    invocation: Option<&Invocation>,
-    workspace: &Workspace,
-) -> Result<Vec<Finding>> {
-    match check {
-        Check::Forbid {} => Ok(files
-            .iter()
-            .map(|path| Finding {
-                path: Some(path.clone()),
-                message: "forbidden path".into(),
-                ..Finding::default()
-            })
-            .collect()),
-        Check::Ast { pattern } => scan(pattern, files, scope),
-        Check::Command { .. } => {
-            execute(workspace, invocation.context("missing command invocation")?)
+    jobs: &[crate::plan::Job<'_>],
+) -> HashMap<usize, Result<Vec<Finding>>> {
+    let mut results = HashMap::new();
+    let mut sources: BTreeMap<&str, Vec<(usize, &str)>> = BTreeMap::new();
+    for (index, job) in jobs.iter().enumerate() {
+        if interrupted() {
+            return results;
+        }
+        if job.files.is_empty() || job.error.is_some() {
+            continue;
+        }
+        match &job.rule.check {
+            Check::Forbid {} => {
+                let findings = job
+                    .files
+                    .iter()
+                    .map(|&path| Finding {
+                        path: Some(path.to_owned()),
+                        message: "forbidden path".into(),
+                        ..Finding::default()
+                    })
+                    .collect();
+                results.insert(index, Ok(findings));
+            }
+            Check::Ast { pattern } => {
+                for &path in &job.files {
+                    sources.entry(path).or_default().push((index, pattern));
+                }
+            }
+            Check::Command { .. } => {}
         }
     }
+
+    let mut patterns = HashMap::new();
+    for (path, rules) in sources {
+        if interrupted() {
+            break;
+        }
+        let lang = SupportLang::from_path(path);
+        let mut source = None;
+        let mut apply = |index: usize, pattern: &str, findings: &mut Vec<Finding>| -> Result<()> {
+            let lang =
+                lang.with_context(|| format!("unsupported file for structural pattern: {path}"))?;
+            let matcher: &Pattern = match patterns.entry((index, lang)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(
+                    compile(pattern, lang)
+                        .with_context(|| format!("invalid {lang} AST pattern for {path}"))?,
+                ),
+            };
+            let tree = source
+                .get_or_insert_with(|| {
+                    let text = git::read(scope, path)?;
+                    AstGrep::try_new(&text, lang).map_err(|err| anyhow!("parse {path}: {err}"))
+                })
+                .as_ref()
+                .map_err(|error| anyhow!("{error:#}"))?;
+            for node in tree.root().find_all(matcher) {
+                let start = node.start_pos();
+                findings.push(Finding {
+                    path: Some(path.to_owned()),
+                    line: Some(start.line() + 1),
+                    column: Some(start.column(&node) + 1),
+                    message: format!("matched {pattern}"),
+                });
+            }
+            Ok(())
+        };
+        for (index, pattern) in rules {
+            if interrupted() {
+                return results;
+            }
+            let result = results.entry(index).or_insert_with(|| Ok(Vec::new()));
+            if let Ok(findings) = result
+                && let Err(error) = apply(index, pattern, findings)
+            {
+                *result = Err(error);
+            }
+        }
+    }
+    results
 }
 
 fn compile(pattern: &str, lang: SupportLang) -> Result<Pattern> {
@@ -114,40 +177,23 @@ fn compile(pattern: &str, lang: SupportLang) -> Result<Pattern> {
     Ok(matcher)
 }
 
-fn scan(pattern: &str, files: &[String], scope: &Scope) -> Result<Vec<Finding>> {
-    let mut patterns = HashMap::new();
-    let mut findings = Vec::new();
-    for path in files {
-        let lang = SupportLang::from_path(path)
-            .with_context(|| format!("unsupported file for structural pattern: {path}"))?;
-        let matcher: &Pattern = match patterns.entry(lang) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(
-                compile(pattern, lang)
-                    .with_context(|| format!("invalid {lang} AST pattern for {path}"))?,
-            ),
-        };
-        let text = git::read(scope, path)?;
-        let tree = AstGrep::try_new(&text, lang).map_err(|err| anyhow!("parse {path}: {err}"))?;
-        for node in tree.root().find_all(matcher) {
-            let start = node.start_pos();
-            findings.push(Finding {
-                path: Some(path.clone()),
-                line: Some(start.line() + 1),
-                column: Some(start.column(&node) + 1),
-                message: format!("matched {pattern}"),
-            });
-        }
-    }
-    Ok(findings)
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn install_interrupt_handler() -> Result<()> {
+    ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))
+        .context("install interrupt handler")
+}
+
+pub(crate) fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
 }
 
 #[cfg(unix)]
-fn execute(workspace: &Workspace, invocation: &Invocation) -> Result<Vec<Finding>> {
+pub(crate) fn execute(workspace: &Workspace, invocation: &Invocation) -> Result<Vec<Finding>> {
     use std::io::{Read, Seek};
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use rustix::io::Errno;
     use rustix::process::{self, Pid, Signal};
@@ -158,17 +204,30 @@ fn execute(workspace: &Workspace, invocation: &Invocation) -> Result<Vec<Finding
     // Files avoid pipe backpressure and don't require every descendant to close its handles.
     let stdout = tempfile::tempfile()?;
     let stderr = tempfile::tempfile()?;
-    let mut child = workspace
-        .command(invocation)?
+    let mut command = workspace.command(invocation)?;
+    command
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
+        .stderr(stderr.try_clone()?);
+    ensure!(!interrupted(), "interrupted");
+    let mut child = command
         .spawn()
         .with_context(|| format!("run {program} in {}", invocation.cwd.display()))?;
 
     let group = Pid::from_child(&child);
-    let waited = child.wait_timeout(Duration::from_secs(seconds.into()));
+    let timeout = Duration::from_secs(seconds.into());
+    let start = Instant::now();
+    let waited = loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if interrupted() || remaining.is_zero() {
+            break Ok(None);
+        }
+        match child.wait_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(None) => continue,
+            outcome => break outcome,
+        }
+    };
     // A leader can exit successfully while its children are still running.
     let cleanup = process::kill_process_group(group, Signal::KILL);
     if cleanup.is_err() && !matches!(waited, Ok(Some(_))) {
@@ -182,6 +241,7 @@ fn execute(workspace: &Workspace, invocation: &Invocation) -> Result<Vec<Finding
     }
 
     let status = waited.with_context(|| format!("wait for {program}"))?;
+    ensure!(!interrupted(), "interrupted");
     let mut message = match status {
         Some(status) if status.success() => return Ok(Vec::new()),
         Some(status) => format!("{program} failed ({status})"),
@@ -206,7 +266,7 @@ fn execute(workspace: &Workspace, invocation: &Invocation) -> Result<Vec<Finding
 }
 
 #[cfg(not(unix))]
-fn execute(_: &Workspace, invocation: &Invocation) -> Result<Vec<Finding>> {
+pub(crate) fn execute(_: &Workspace, invocation: &Invocation) -> Result<Vec<Finding>> {
     Err(anyhow!(
         "running {} requires Unix process groups",
         invocation.program.display()

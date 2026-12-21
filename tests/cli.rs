@@ -18,18 +18,21 @@ impl Repo {
         repo
     }
 
-    fn output(&self, program: &str, args: &[&str], status: i32) -> Output {
+    fn command(&self, program: &str) -> Command {
         let bin = Path::new(TIPAR).parent().unwrap();
-        let output = Command::new(program)
-            .args(args)
+        let mut command = Command::new(program);
+        command
             .current_dir(self.0.path())
             .env_clear()
             .env("HOME", self.0.path())
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command
+    }
+
+    fn output(&self, program: &str, args: &[&str], status: i32) -> Output {
+        let output = self.command(program).args(args).output().unwrap();
         assert_eq!(
             output.status.code(),
             Some(status),
@@ -371,6 +374,13 @@ paths = ["absent"]
             {"id":"absent","selected":0,"status":"skipped","reason":"no matching inputs"}
         ])
     );
+    assert!(result["diagnostics"][0]["fix"].is_null());
+    let text = repo.tipar(&["check", "--staged"], 2);
+    assert!(
+        text.contains("verify") && text.contains("workspace verification failed"),
+        "{text}"
+    );
+    assert!(!text.contains("Format the source") && !text.contains("Check formatting"));
     assert_eq!(repo.read("before"), "original\n");
     assert_eq!(repo.read("src/app.ts"), "unstaged\n");
     assert!(!repo.0.path().join("ran-verify").exists());
@@ -466,7 +476,7 @@ paths = ["**/*.ts"]
 exclude = ["./web/generated/**", "other.ts"]
 cwd = "web"
 program = "sh"
-args = ["record.sh", "{files}", "x{dirs}", "{dirs}"]
+args = ["record.sh", "{files}", "x{literal}", "{dirs}"]
 "#,
     );
     repo.write("web/record.sh", "printf '%s\\n' \"$#\" \"$@\" >> log\n");
@@ -505,7 +515,7 @@ args = ["record.sh", "{files}", "x{dirs}", "{dirs}"]
             "./-flag.ts",
             "./src/a b;$.ts",
             "./src/z.ts",
-            "x{dirs}",
+            "x{literal}",
             ".",
             "./src"
         ])
@@ -513,7 +523,7 @@ args = ["record.sh", "{files}", "x{dirs}", "{dirs}"]
     repo.check(&[], 0);
     assert_eq!(
         repo.read("web/log"),
-        "6\n./-flag.ts\n./src/a b;$.ts\n./src/z.ts\nx{dirs}\n.\n./src\n"
+        "6\n./-flag.ts\n./src/a b;$.ts\n./src/z.ts\nx{literal}\n.\n./src\n"
     );
 }
 
@@ -562,10 +572,12 @@ fix = "Install the tool"
     assert_eq!(result["results"][0]["status"], "error");
     let message = result["diagnostics"][0]["message"].as_str().unwrap();
     assert!(message.contains("tipar-nonexistent-program"));
+    assert!(result["diagnostics"][0]["fix"].is_null());
+    assert!(!repo.tipar(&["check"], 2).contains("Install the tool"));
 }
 
 #[test]
-fn command_failure_preserves_both_streams_without_a_fix() {
+fn command_failure_preserves_both_streams_and_optional_fix() {
     let repo = Repo::new();
     repo.write(
         "tipar.toml",
@@ -593,6 +605,14 @@ args = ["-c", "echo '[{}]'; echo details >&2; exit 7"]
             .contains("[{}]\ndetails")
     );
     assert!(!repo.tipar(&["check"], 1).contains("Fix:"));
+
+    repo.write(
+        "tipar.toml",
+        &format!("{rules}\nfix = 'Update the input'\n"),
+    );
+    let failed = repo.check(&[], 1);
+    assert_eq!(failed["diagnostics"][0]["fix"], "Update the input");
+    assert!(repo.tipar(&["check"], 1).contains("Update the input"));
 }
 
 #[test]
@@ -718,8 +738,19 @@ fix = "Use businessNow() instead."
         }])
     );
     let text = repo.tipar(&["check", "--staged"], 1);
-    assert!(text.contains("src/time.ts:2:3: business-clock"));
-    assert!(text.contains("Fix: Use businessNow() instead."));
+    let mut lines = text.lines();
+    let finding = lines.next().unwrap();
+    assert!(
+        finding.contains("failed")
+            && finding.contains("business-clock")
+            && finding.contains("src/time.ts:2:3")
+            && finding.contains("Date.now()"),
+        "{text}"
+    );
+    assert!(
+        lines.next().unwrap().contains("Use businessNow() instead."),
+        "{text}"
+    );
 }
 
 #[test]
@@ -783,12 +814,34 @@ fn pattern_errors_are_contextual_and_only_reported_when_scanning() {
 }
 
 #[test]
+fn embedded_placeholders_are_never_literal_arguments() {
+    let repo = Repo::new();
+    for (mode, token) in [
+        ("args = ['--input={files}']", "{files}"),
+        ("args = ['{files}', 'x{dirs}']", "{dirs}"),
+        ("args = ['{files}.txt', '{dirs}']", "{files}"),
+        ("project = true\nargs = ['x{dirs}']", "{dirs}"),
+        ("project = true\nargs = ['--input={files}']", "{files}"),
+    ] {
+        repo.write(
+            "tipar.toml",
+            &format!("[[rules]]\nid='embedded'\npaths=['absent']\nprogram='cmd'\n{mode}"),
+        );
+        let result = repo.check(&["--dry-run"], 2);
+        let error = result["error"].as_str().unwrap();
+        assert!(
+            error.contains("embedded") && error.contains(token),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn commands_require_one_input_mode_before_selection() {
     let repo = Repo::new();
     for mode in [
         "",
         "args = []",
-        "args = ['--input={files}', 'x{dirs}']",
         "project = false",
         "project = true\nargs = ['{dirs}']",
         "project = true\nargs = ['{files}']",
@@ -834,6 +887,13 @@ args = ["{dirs}"]
 id = "blocked"
 paths = ["input"]
 kind = "forbid"
+fix = "Remove the input"
+
+[[rules]]
+id = "removed"
+paths = ["old.ts"]
+program = "false"
+args = ["{files}"]
 
 [[rules]]
 id = "project"
@@ -845,6 +905,9 @@ project = true
     );
     repo.write("input", "");
     repo.write("other", "");
+    repo.write("old.ts", "");
+    repo.git(&["add", "old.ts"]);
+    fs::remove_file(repo.0.path().join("old.ts")).unwrap();
     let rules = repo.tipar(&["rules"], 0);
     assert!(!rules.contains("project = false"));
     assert!(rules.contains("project = true"));
@@ -857,6 +920,7 @@ project = true
             {"id":"missing","selected":1,"status":"error"},
             {"id":"excluded","selected":0,"status":"skipped","reason":"no matching inputs"},
             {"id":"blocked","selected":1,"status":"failed"},
+            {"id":"removed","selected":0,"status":"skipped","reason":"only deletions"},
             {"id":"project","selected":2,"status":"passed"}
         ])
     );
@@ -865,16 +929,46 @@ project = true
     assert_eq!(result["diagnostics"][1]["id"], "blocked");
     assert_eq!(repo.read("log"), "ran\n");
     let text = repo.tipar(&["check"], 2);
-    assert!(text.starts_with(concat!(
-        "error   missing: 1 path selected\n",
-        "skipped excluded: no matching inputs\n",
-        "failed  blocked: 1 path selected\n",
-        "passed  project: project check triggered by 2 paths\n",
-    )));
+    assert!(
+        !text.contains("excluded") && !text.contains("project"),
+        "{text}"
+    );
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let mut expect_line = |parts: &[&str]| {
+        let line = lines
+            .next()
+            .unwrap_or_else(|| panic!("missing {parts:?}: {text}"));
+        assert!(parts.iter().all(|part| line.contains(*part)), "{text}");
+    };
+    expect_line(&["error", "missing", "tipar-nonexistent-program"]);
+    expect_line(&["failed", "blocked", "input", "forbidden path"]);
+    expect_line(&["Remove the input"]);
+    expect_line(&["skipped", "removed", "only deletions"]);
+    expect_line(&["1 passed", "1 failed", "2 skipped", "1 error"]);
+    assert!(lines.next().is_none(), "{text}");
+
+    let preview = repo.tipar(&["check", "--dry-run"], 0);
+    let mut rest = preview.as_str();
+    for part in [
+        "planned missing",
+        "tipar-nonexistent-program",
+        "skipped excluded",
+        "no matching inputs",
+        "planned blocked",
+        "skipped removed",
+        "only deletions",
+        "planned project",
+        "2 paths",
+    ] {
+        rest = rest
+            .split_once(part)
+            .unwrap_or_else(|| panic!("missing {part}: {preview}"))
+            .1;
+    }
 }
 
 #[test]
-fn staged_setup_failure_reports_each_selected_command_without_running_checks() {
+fn missing_dependency_only_blocks_its_own_staged_command() {
     let repo = Repo::new();
     repo.write(
         "tipar.toml",
@@ -887,15 +981,17 @@ kind = "forbid"
 [[rules]]
 id = "read"
 paths = ["input"]
-program = "cat"
-args = ["{files}"]
+program = "sh"
+args = ["-c", 'cat "$1" > "$HOME/observed"', "read", "{files}"]
 
 [[rules]]
 id = "project"
 paths = ["input"]
-program = "true"
+program = "sh"
+args = ["-c", 'touch "$HOME/unexpected"']
 project = true
 dependencies = ["missing"]
+fix = "Edit the input"
 
 [[rules]]
 id = "other"
@@ -918,6 +1014,7 @@ project = true
             .all(|r| r["status"] == "skipped")
     );
     repo.git(&["add", "input"]);
+    repo.write("input", "unstaged");
     let preview = repo.check(&["--staged", "--dry-run"], 0);
     assert_eq!(preview["results"][2]["status"], "planned");
     assert_eq!(preview["results"][3]["status"], "skipped");
@@ -927,19 +1024,262 @@ project = true
     assert_eq!(
         result["results"],
         json!([
-            {"id":"blocked","selected":1,"status":"skipped","reason":"shared workspace setup failed"},
-            {"id":"read","selected":1,"status":"error"},
+            {"id":"blocked","selected":1,"status":"failed"},
+            {"id":"read","selected":1,"status":"passed"},
             {"id":"project","selected":1,"status":"error"},
             {"id":"other","selected":0,"status":"skipped","reason":"no matching inputs"}
         ])
     );
     let diagnostics = result["diagnostics"].as_array().unwrap();
     assert_eq!(diagnostics.len(), 2);
-    for (diagnostic, id) in diagnostics.iter().zip(["read", "project"]) {
-        assert_eq!(diagnostic["id"], id);
-        let message = diagnostic["message"].as_str().unwrap();
-        assert!(message.contains("shared workspace setup failed") && message.contains("missing"));
+    assert_eq!(diagnostics[0]["id"], "blocked");
+    assert_eq!(diagnostics[1]["id"], "project");
+    assert!(
+        diagnostics[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing")
+    );
+    assert!(diagnostics[1]["fix"].is_null());
+    assert_eq!(repo.read("observed"), "staged");
+    assert!(!repo.0.path().join("unexpected").exists());
+}
+
+#[test]
+fn a_conflicting_dependency_link_only_blocks_its_own_command() {
+    let repo = Repo::new();
+    repo.write(".gitignore", "Tools/\ntools/\n");
+    repo.write("Tools/bin/config", "local");
+    repo.write("input", "index");
+    let commands = [
+        ("root", "['Tools']"),
+        ("nested", "['tools/bin']"),
+        ("other", "[]"),
+    ];
+    let rules = commands.map(|(id, dependencies)| {
+        format!(
+            "[[rules]]\nid='{id}'\npaths=['input']\nprogram='true'\nargs=['{id}', '{{files}}']\ndependencies={dependencies}\n"
+        )
+    });
+    repo.write("tipar.toml", &rules.concat());
+    repo.git(&["add", "."]);
+    repo.write("input", "local");
+
+    let result = repo.check(&["--staged"], 2);
+    assert_eq!(result["results"][0]["status"], "passed", "{result}");
+    assert_eq!(result["results"][1]["status"], "error");
+    assert_eq!(result["results"][2]["status"], "passed");
+    assert_eq!(result["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(repo.read("Tools/bin/config"), "local");
+    assert!(!repo.0.path().join("Tools/bin").is_symlink());
+}
+
+#[test]
+fn path_outside_cwd_only_prevents_its_own_invocation() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        r#"
+[[rules]]
+id = "web-only"
+paths = ["app.ts"]
+cwd = "web"
+program = "sh"
+args = ["-c", 'touch "$HOME/unexpected"', "check", "{files}"]
+fix = "Reformat source"
+
+[[rules]]
+id = "read"
+paths = ["app.ts"]
+program = "sh"
+args = ["-c", 'cat "$1" > observed', "read", "{files}"]
+
+[[rules]]
+id = "clock"
+paths = ["app.ts"]
+pattern = "Date.now()"
+
+[[rules]]
+id = "blocked"
+paths = ["app.ts"]
+kind = "forbid"
+"#,
+    );
+    repo.write("web/config", "");
+    repo.write("app.ts", "Date.now();");
+    let check = repo.check(&[], 2);
+    assert_eq!(
+        check["results"],
+        json!([
+            {"id":"web-only","selected":1,"status":"error"},
+            {"id":"read","selected":1,"status":"passed"},
+            {"id":"clock","selected":1,"status":"failed"},
+            {"id":"blocked","selected":1,"status":"failed"}
+        ])
+    );
+    assert_eq!(check["jobs"][0]["id"], "web-only");
+    assert!(check["jobs"][0]["invocation"].is_null());
+    let findings = check["diagnostics"].as_array().unwrap();
+    assert_eq!(findings.len(), 3);
+    assert_eq!(findings[0]["id"], "web-only");
+    assert!(findings[0]["fix"].is_null());
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("app.ts") && message.contains("web"),
+        "{message}"
+    );
+    assert_eq!(findings[1]["id"], "clock");
+    assert_eq!(findings[2]["id"], "blocked");
+    assert!(!repo.0.path().join("unexpected").exists());
+    assert_eq!(repo.read("observed"), "Date.now();");
+}
+
+#[test]
+fn overlapping_patterns_read_one_staged_blob_and_isolate_invalid_patterns() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        r#"
+[[rules]]
+id = "broken"
+paths = ["app.ts"]
+pattern = "call(1 + )"
+fix = "Replace the call"
+
+[[rules]]
+id = "call"
+paths = ["**/*.ts"]
+pattern = "call()"
+
+[[rules]]
+id = "log"
+paths = ["app.ts"]
+pattern = "log()"
+"#,
+    );
+    repo.write("app.ts", "log();\ncall();\n");
+    repo.git(&["add", "."]);
+    repo.write("app.ts", "other();");
+    let output = repo
+        .command(TIPAR)
+        .env("GIT_TRACE2_EVENT", repo.0.path().join(".git/events"))
+        .args(["check", "--staged", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for (i, (id, status, line)) in [
+        ("broken", "error", Value::Null),
+        ("call", "failed", json!(2)),
+        ("log", "failed", json!(1)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(result["results"][i]["status"], status, "{result}");
+        assert_eq!(result["diagnostics"][i]["id"], id);
+        assert_eq!(result["diagnostics"][i]["line"], line);
     }
+    assert!(result["diagnostics"][0]["fix"].is_null());
+    let trace = repo.read(".git/events");
+    let reads = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "start")
+        .filter(|event| {
+            event["argv"].as_array().unwrap().ends_with(&[
+                json!("cat-file"),
+                json!("blob"),
+                json!(":0:app.ts"),
+            ])
+        })
+        .count();
+    assert_eq!(reads, 1, "source blob reads");
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupt_stops_the_staged_command_and_child_and_removes_the_checkout() {
+    use rustix::io::Errno;
+    use rustix::process::{self, Pid, Signal};
+    use std::os::unix::process::CommandExt;
+    fn within(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while !done() {
+            if start.elapsed() >= Duration::from_secs(seconds) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        r#"
+[[rules]]
+id = "slow"
+paths = ["input"]
+program = "sh"
+args = ["check.sh", "{files}"]
+timeout = 12
+"#,
+    );
+    repo.write(
+        "check.sh",
+        r#"grep -qx staged "$1" || exit 1
+sleep 8 &
+printf '%s\n' "$PWD" "$$" "$!" > "$HOME/starting"
+mv "$HOME/starting" "$HOME/ready"
+wait
+"#,
+    );
+    repo.write("input", "staged\n");
+    repo.git(&["add", "."]);
+    repo.write("input", "unstaged\n");
+
+    let mut cli = repo
+        .command(TIPAR)
+        .args(["check", "--staged"])
+        .env("TMPDIR", repo.0.path().join(".git"))
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let ready = repo.0.path().join("ready");
+    let started = within(5, || {
+        assert!(
+            cli.try_wait().unwrap().is_none(),
+            "CLI exited before command started"
+        );
+        ready.exists()
+    });
+    let interrupt = process::kill_process_group(Pid::from_child(&cli), Signal::INT);
+    if !within(3, || cli.try_wait().unwrap().is_some()) {
+        let _ = cli.kill();
+        within(1, || cli.try_wait().unwrap().is_some());
+        panic!("CLI did not exit promptly after SIGINT");
+    }
+    interrupt.unwrap();
+    assert!(started, "command never became ready");
+    assert!(!cli.try_wait().unwrap().unwrap().success());
+    let record = repo.read("ready");
+    let mut lines = record.lines();
+    let checkout = Path::new(lines.next().unwrap());
+    assert_ne!(checkout, repo.0.path().canonicalize().unwrap());
+    assert!(
+        !checkout.try_exists().unwrap(),
+        "checkout survived: {checkout:?}"
+    );
+    for _ in 0..2 {
+        let pid = Pid::from_raw(lines.next().unwrap().parse().unwrap()).unwrap();
+        assert!(
+            within(2, || process::getpgid(Some(pid)) == Err(Errno::SRCH)),
+            "surviving process {pid:?}"
+        );
+    }
+    assert_eq!(repo.read("input"), "unstaged\n");
+    assert_eq!(repo.run("git", &["show", ":input"], 0), "staged\n");
 }
 
 #[test]
@@ -955,6 +1295,7 @@ program = "sleep"
 args = ["7"]
 project = true
 timeout = 1
+fix = "Edit the input"
 
 [[rules]]
 id = "read"
@@ -967,6 +1308,7 @@ args = ["{files}"]
     let result = repo.check(&[], 2);
     assert_eq!(result["results"][0]["status"], "error");
     assert_eq!(result["results"][1]["status"], "passed");
+    assert!(result["diagnostics"][0]["fix"].is_null());
     assert!(
         result["diagnostics"][0]["message"]
             .as_str()

@@ -5,9 +5,10 @@ mod model;
 mod plan;
 mod snapshot;
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use clap::Parser;
 use serde::Serialize;
 use serde_json::json;
@@ -38,7 +39,7 @@ enum Cli {
         #[arg(long)]
         json: bool,
     },
-    /// Report each rule's result for changed paths in the working tree.
+    /// Check changed paths in the working tree and summarize the results.
     Check {
         /// Check the Git index. Commands use a temporary checkout if there are unstaged edits.
         #[arg(long, conflicts_with = "all")]
@@ -120,192 +121,241 @@ struct Diagnostic<'a> {
     finding: Finding,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+impl<'a> Diagnostic<'a> {
+    fn error(id: &'a str, message: String) -> Self {
+        Self {
+            id,
+            fix: None,
+            finding: Finding {
+                message,
+                ..Finding::default()
+            },
+        }
+    }
+}
+
+const NO_MATCH: &str = "no matching inputs";
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "status", content = "reason", rename_all = "lowercase")]
 enum Status {
     Passed,
     Failed,
-    Skipped,
+    Skipped(&'static str),
     Error,
     Planned,
-}
-
-impl Status {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Passed => "passed",
-            Self::Failed => "failed",
-            Self::Skipped => "skipped",
-            Self::Error => "error",
-            Self::Planned => "planned",
-        }
-    }
 }
 
 #[derive(Serialize)]
 struct RuleResult<'a> {
     id: &'a str,
+    #[serde(flatten)]
     status: Status,
     selected: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    scope: &'static str,
+    dry_run: bool,
+    jobs: Vec<&'a Job<'a>>,
+    results: Vec<RuleResult<'a>>,
+    diagnostics: Vec<Diagnostic<'a>>,
 }
 
 fn check(scope: &Scope, base: Option<&str>, dry_run: bool, json: bool) -> Result<ExitCode> {
     let rules = plan::rules(scope)?;
-    let jobs = plan::build(&rules, &git::changes(scope)?, scope)?;
-    let selected: Vec<_> = jobs.iter().filter(|job| !job.files.is_empty()).collect();
-    let workspace = (!dry_run && !selected.is_empty()).then(|| {
-        let commands: Vec<_> = selected
-            .iter()
-            .filter_map(|job| job.invocation.as_ref())
-            .collect();
-        Workspace::prepare(scope, &commands)
+    let changes = git::changes(scope)?;
+    let mut jobs = plan::build(&rules, &changes, scope)?;
+    if dry_run && !json {
+        println!("Dry run\nScope: {}", scope.label());
+        if let (Scope::Base { head, merge_base }, Some(reference)) = (scope, base) {
+            println!("Changes from merge base {merge_base} with {reference} to HEAD {head}");
+        }
+    }
+
+    let workspace = (!dry_run && jobs.iter().any(|job| job.invocation.is_some())).then(|| {
+        engines::install_interrupt_handler().and_then(|()| Workspace::prepare(scope, &mut jobs))
     });
+    if engines::interrupted() {
+        return Ok(ExitCode::from(130));
+    }
+    let mut builtins = if dry_run {
+        Default::default()
+    } else {
+        engines::builtins(scope, &jobs)
+    };
 
     let mut results = Vec::new();
     let mut diagnostics = Vec::new();
+    let (mut passed, mut failed, mut skipped, mut errors) = (0, 0, 0, 0);
     let mut stopped = false;
-    for job in &jobs {
+    for (index, job) in jobs.iter_mut().enumerate() {
+        if engines::interrupted() {
+            return Ok(ExitCode::from(130));
+        }
         let id = job.rule.id.as_str();
-        let mut report = |finding| {
-            diagnostics.push(Diagnostic {
-                id,
-                fix: job.rule.fix.as_deref(),
-                finding,
+        let status = if job.files.is_empty() {
+            Status::Skipped(if job.only_deleted {
+                "only deletions"
+            } else {
+                NO_MATCH
             })
-        };
-        let (status, reason) = match &workspace {
-            _ if job.files.is_empty() => (Status::Skipped, Some("no matching inputs")),
-            None => (Status::Planned, None),
-            Some(Err(_)) if job.invocation.is_none() => {
-                (Status::Skipped, Some("shared workspace setup failed"))
-            }
-            Some(Err(error)) => {
-                report(Finding {
-                    message: format!("shared workspace setup failed: {error:#}"),
-                    ..Finding::default()
-                });
-                (Status::Error, None)
-            }
-            Some(Ok(_)) if stopped => (Status::Skipped, Some("workspace verification failed")),
-            Some(Ok(workspace)) => {
-                let mut status = match engines::run(
-                    &job.rule.check,
-                    &job.files,
-                    scope,
-                    job.invocation.as_ref(),
-                    workspace,
-                ) {
-                    Ok(findings) if findings.is_empty() => Status::Passed,
-                    Ok(findings) => {
-                        findings.into_iter().for_each(&mut report);
-                        Status::Failed
+        } else if stopped {
+            Status::Skipped("workspace verification failed")
+        } else if let Some(message) = job.error.take() {
+            diagnostics.push(Diagnostic::error(id, message));
+            Status::Error
+        } else if dry_run {
+            Status::Planned
+        } else {
+            let mut verification = Ok(());
+            let outcome = match (&job.invocation, &workspace) {
+                (Some(invocation), Some(Ok(workspace))) => {
+                    let outcome = engines::execute(workspace, invocation);
+                    if engines::interrupted() {
+                        return Ok(ExitCode::from(130));
                     }
-                    Err(error) => {
-                        report(Finding {
-                            message: format!("{error:#}"),
-                            ..Finding::default()
-                        });
-                        Status::Error
-                    }
-                };
-                if job.invocation.is_some()
-                    && let Err(error) = workspace.verify(scope)
-                {
-                    report(Finding {
-                        message: format!("{error:#}"),
-                        ..Finding::default()
-                    });
-                    status = Status::Error;
-                    stopped = true;
+                    verification = workspace.verify(scope);
+                    outcome
                 }
-                (status, None)
+                (Some(_), Some(Err(error))) => {
+                    Err(anyhow!("shared workspace setup failed: {error:#}"))
+                }
+                (Some(_), None) => Err(anyhow!("missing command workspace")),
+                (None, _) => builtins
+                    .remove(&index)
+                    .unwrap_or_else(|| Err(anyhow!("missing built-in check result"))),
+            };
+            let status = match outcome {
+                Ok(findings) if findings.is_empty() => Status::Passed,
+                Ok(findings) => {
+                    diagnostics.extend(findings.into_iter().map(|finding| Diagnostic {
+                        id,
+                        fix: job.rule.fix.as_deref(),
+                        finding,
+                    }));
+                    Status::Failed
+                }
+                Err(error) => {
+                    diagnostics.push(Diagnostic::error(id, format!("{error:#}")));
+                    Status::Error
+                }
+            };
+            if let Err(error) = verification {
+                diagnostics.push(Diagnostic::error(id, format!("{error:#}")));
+                stopped = true;
+                Status::Error
+            } else {
+                status
             }
         };
-        results.push(RuleResult {
-            id,
-            status,
-            selected: job.files.len(),
-            reason,
-        });
+
+        match status {
+            Status::Passed => passed += 1,
+            Status::Failed => failed += 1,
+            Status::Skipped(_) => skipped += 1,
+            Status::Error => errors += 1,
+            Status::Planned => {}
+        }
+        if json {
+            results.push(RuleResult {
+                id,
+                status,
+                selected: job.files.len(),
+            });
+        } else {
+            print_result(job, status, dry_run, &diagnostics)?;
+            diagnostics.clear();
+        }
+    }
+    if engines::interrupted() {
+        return Ok(ExitCode::from(130));
     }
 
     if json {
-        println!(
-            "{}",
-            json!({
-                "scope": scope.label(), "dry_run": dry_run, "jobs": selected,
-                "results": results, "diagnostics": diagnostics
-            })
-        );
-    } else {
-        if dry_run {
-            println!("Dry run\nScope: {}", scope.label());
-            if let (Scope::Base { head, merge_base }, Some(reference)) = (scope, base) {
-                println!("Changes from merge base {merge_base} with {reference} to HEAD {head}");
-            }
-        }
-        if jobs.is_empty() {
-            println!("No rules configured.");
-        }
-        for (job, result) in jobs.iter().zip(&results) {
-            print_result(job, result);
-        }
-        for diagnostic in &diagnostics {
-            print_diagnostic(diagnostic);
-        }
+        let report = Report {
+            scope: scope.label(),
+            dry_run,
+            jobs: jobs.iter().filter(|job| !job.files.is_empty()).collect(),
+            results,
+            diagnostics,
+        };
+        let mut stdout = io::stdout().lock();
+        serde_json::to_writer(&mut stdout, &report)?;
+        writeln!(stdout)?;
+    } else if jobs.is_empty() {
+        println!("No rules configured.");
+    } else if !dry_run {
+        let suffix = if errors == 1 { "" } else { "s" };
+        println!("{passed} passed, {failed} failed, {skipped} skipped, {errors} error{suffix}");
     }
 
-    Ok(if results.iter().any(|r| r.status == Status::Error) {
+    Ok(if errors > 0 {
         ExitCode::from(2)
-    } else if results.iter().any(|r| r.status == Status::Failed) {
+    } else if failed > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     })
 }
 
-fn print_result(job: &Job<'_>, result: &RuleResult<'_>) {
-    print!("{:<7} {}: ", result.status.label(), result.id);
-    if let Some(reason) = result.reason {
-        println!("{reason}");
-        return;
-    }
-    let paths = if result.selected == 1 {
-        "path"
-    } else {
-        "paths"
-    };
-    if job.invocation.as_ref().is_some_and(|cmd| cmd.project) {
-        println!("project check triggered by {} {paths}", result.selected);
-    } else {
-        println!("{} {paths} selected", result.selected);
-    }
-    if result.status == Status::Planned {
-        println!("  paths: {}", job.files.join(", "));
-        if let Some(cmd) = &job.invocation {
-            println!("  cwd: {}", cmd.cwd.display());
-            print!("  {}", cmd.program.display());
-            for arg in &cmd.args {
-                print!(" {arg:?}");
-            }
-            println!();
+fn print_result(
+    job: &Job<'_>,
+    status: Status,
+    dry_run: bool,
+    diagnostics: &[Diagnostic<'_>],
+) -> io::Result<()> {
+    let label = match status {
+        Status::Passed => return Ok(()),
+        Status::Skipped(NO_MATCH) if !dry_run => return Ok(()),
+        Status::Skipped(reason) => {
+            println!("skipped {}: {reason}", job.rule.id);
+            return io::stdout().flush();
         }
+        Status::Planned => "planned",
+        Status::Failed => "failed",
+        Status::Error => "error",
+    };
+    if dry_run {
+        print_plan(job, label);
     }
+    for diagnostic in diagnostics {
+        if !dry_run {
+            print!("{label:<7} ");
+        }
+        let finding = &diagnostic.finding;
+        if let Some(path) = &finding.path {
+            print!("{path}");
+            if let (Some(line), Some(column)) = (finding.line, finding.column) {
+                print!(":{line}:{column}");
+            }
+            print!(": ");
+        }
+        println!("{}: {}", diagnostic.id, finding.message);
+    }
+    if let Some(fix) = diagnostics.first().and_then(|d| d.fix) {
+        println!("  Fix: {fix}");
+    }
+    io::stdout().flush()
 }
 
-fn print_diagnostic(diagnostic: &Diagnostic<'_>) {
-    let finding = &diagnostic.finding;
-    if let Some(path) = &finding.path {
-        print!("{path}");
-        if let (Some(line), Some(column)) = (finding.line, finding.column) {
-            print!(":{line}:{column}");
-        }
-        print!(": ");
+fn print_plan(job: &Job<'_>, label: &str) {
+    print!("{label:<7} {}: ", job.rule.id);
+    let selected = job.files.len();
+    let paths = if selected == 1 { "path" } else { "paths" };
+    if job.invocation.as_ref().is_some_and(|cmd| cmd.project) {
+        println!("project check triggered by {selected} {paths}");
+    } else {
+        println!("{selected} {paths} selected");
     }
-    println!("{}: {}", diagnostic.id, finding.message);
-    if let Some(fix) = diagnostic.fix {
-        println!("  Fix: {fix}");
+    println!("  paths: {}", job.files.join(", "));
+    if let Some(cmd) = &job.invocation {
+        println!("  cwd: {}", cmd.cwd.display());
+        print!("  {}", cmd.program.display());
+        for arg in &cmd.args {
+            print!(" {arg:?}");
+        }
+        println!();
     }
 }
