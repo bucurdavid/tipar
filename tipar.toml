@@ -27,3 +27,52 @@ program = "cargo"
 args = ["test", "--locked", "--all-targets"]
 project = true
 timeout = 600
+
+[[requirements]]
+id = "language-agnostic"
+paths = ["src/**"]
+description = """
+Keep Tipar independent of programming languages, frameworks and external tools.
+Express project-specific behavior through configuration and generic execution mechanisms.
+"""
+
+[[requirements]]
+id = "single-snapshot"
+paths = ["src/git.rs", "src/snapshot.rs", "src/engines.rs"]
+description = """
+Evaluate every check against the same selected snapshot.
+Preserve the user's files, staging choices and unrelated changes throughout execution.
+"""
+
+[[requirements]]
+id = "truthful-results"
+paths = ["src/main.rs", "src/engines.rs", "src/plan.rs"]
+description = """
+Report success only for completed checks. Distinguish violations, execution errors and skips.
+Never turn an unavailable check into a pass.
+"""
+
+[[requirements]]
+id = "proportional-work"
+paths = ["src/plan.rs", "src/engines.rs", "src/git.rs"]
+description = """
+Keep work proportional to selected changes. Share file reads, parsing and intermediate results across rules.
+Avoid repeating expensive operations per rule.
+"""
+
+[[requirements]]
+id = "separation-of-responsibilities"
+paths = ["src/**", "SKILL.md"]
+description = """
+The CLI retrieves context and runs deterministic checks. The agent interprets requirements and exercises judgment.
+Only `tipar context` displays requirements.
+Keep command documentation in CLI help and agent guidance in the bundled skill.
+"""
+
+[[requirements]]
+id = "minimalism"
+paths = ["**/*"]
+description = """
+Every new configuration field, command, dependency or abstraction must solve a demonstrated problem.
+Prefer extending existing mechanisms. Keep the common workflow simple.
+"""

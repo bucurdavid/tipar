@@ -254,10 +254,12 @@ including successful previews, no matches, and no configured rules.
 
 ## Contribute to Tipar
 
-Run this repository's [checks](tipar.toml) without installing Tipar:
+Run this repository's [checks](tipar.toml) without installing Tipar. Version 0.3.0
+rejects this config because it contains `[[requirements]]`:
 
 ```sh
 cargo build --release --locked
+target/release/tipar context src/main.rs
 target/release/tipar check
 target/release/tipar check --all
 ```
