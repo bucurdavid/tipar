@@ -1,14 +1,16 @@
 ---
 name: tipar
-description: Check changed files against project rules, fix violations, and propose rules for recurring mistakes.
+description: Run project checks on edits, local reviews, and commits in repositories with tipar.toml. Set up Tipar when asked.
 ---
 
-Read the diff, nearby code, and relevant project decisions first. Infer the intended behavior. Ask only if a missing decision would change the fix.
+Tipar checks code patterns and runs project commands on changed paths. Review `tipar.toml`, its includes, and the commands before running them. For commits, review the staged config. Stop if you cannot trust the commands.
 
-Review `tipar.toml` and the tools it invokes. For a commit, review the staged configuration. Stop if you cannot trust the project commands.
+Read the diff, nearby code, and relevant project decisions. Ask only if a missing decision would change the fix.
 
-Run `tipar check` for local changes or `tipar check --staged` before committing. Add `--json` for structured findings. Use `--dry-run` only when you need to see which files or commands Tipar would select.
+Run `tipar check` for local changes or `tipar check --staged` before a commit. Use `--dry-run` only if you need to preview the selection. Add `--json` for structured results.
 
-Fix the cause without changing the intended behavior or weakening a rule. Preserve unrelated work and the user's staging choices. Repeat the same check and report any remaining failures.
+Preserve the intended behavior, unrelated edits, and staging choices. Fix the cause without weakening a rule. Repeat the check and report remaining failures.
 
-Propose a new rule only when concrete examples show a recurring mistake. Show what should pass and fail. Get approval before changing the rules. Leave judgment calls to human reviewers.
+When asked to set up Tipar, inspect project conventions, tools, and existing checks. Propose a minimal `tipar.toml`. Use `pattern` for a specific code structure without installing anything. Use `program` for existing tools or checks that need project context. Get approval before adding or changing rules.
+
+For recurring mistakes, show concrete examples and propose a rule tested against both passing and failing cases. Leave judgment calls to reviewers.

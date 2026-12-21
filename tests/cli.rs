@@ -14,8 +14,6 @@ impl Repo {
         fs::create_dir_all(&target).unwrap();
         let repo = Self(TempDir::new_in(target).unwrap());
         repo.git(&["init", "-q", "--template="]);
-        repo.git(&["config", "user.name", "Tester"]);
-        repo.git(&["config", "user.email", "tester@example.invalid"]);
         repo
     }
 
@@ -73,8 +71,9 @@ fn init_installs_only_requested_files_and_preserves_edits() {
     repo.tipar(&["init"], 0);
     assert!(!repo.0.path().join(hook).exists());
     assert!(!repo.0.path().join(skill).exists());
-    repo.write("app/.env", "");
-    assert_eq!(repo.check(&[], 1)["diagnostics"][0]["path"], "app/.env");
+    assert!(repo.read("tipar.toml").contains("# [[rules]]"));
+    assert_eq!(repo.tipar(&["rules"], 0), "");
+    assert_eq!(repo.check(&[], 0)["jobs"], json!([]));
 
     repo.write("tipar.toml", "# custom rules\n");
     let init = ["init", "--hook", "--skill"];
@@ -91,9 +90,10 @@ fn init_installs_only_requested_files_and_preserves_edits() {
 }
 
 #[test]
-fn worktree_combines_changes_but_only_all_includes_clean_files() {
+fn hook_reads_config_and_includes_from_the_index() {
     let repo = Repo::new();
-    repo.write("tipar.toml", "include = ['policy.toml']\n");
+    repo.tipar(&["init", "--hook"], 0);
+    repo.write("tipar.toml", "include = ['policy.toml']");
     repo.write(
         "policy.toml",
         r#"
@@ -104,124 +104,20 @@ paths = ["**/*.dump"]
 fix = "Remove the dump"
 "#,
     );
-    assert!(repo.tipar(&["rules"], 0).contains("no-dumps"));
-    repo.write(".gitignore", "ignored.dump\n");
-    repo.write("clean.dump", "");
-    repo.write("modified.dump", "");
+    repo.write("a.dump", "");
     repo.git(&["add", "."]);
-    repo.git(&["commit", "-m", "baseline"]);
-    repo.write("modified.dump", "changed");
-    repo.write("staged.dump", "");
-    repo.git(&["add", "staged.dump"]);
-    repo.write("untracked.dump", "");
-    repo.write("ignored.dump", "");
-
-    let changed = repo.check(&[], 1);
-    assert_eq!(changed["scope"], "worktree");
-    assert_eq!(
-        changed["jobs"][0]["files"],
-        json!(["modified.dump", "staged.dump", "untracked.dump"])
-    );
-    assert_eq!(changed["diagnostics"].as_array().unwrap().len(), 3);
-    let all = repo.check(&["--all"], 1);
-    assert_eq!(all["scope"], "all");
-    assert_eq!(
-        all["jobs"][0]["files"],
-        json!([
-            "clean.dump",
-            "modified.dump",
-            "staged.dump",
-            "untracked.dump"
-        ])
-    );
-}
-
-#[test]
-fn hook_checks_index_versions_of_both_config_and_source() {
-    let repo = Repo::new();
-    repo.tipar(&["init", "--hook"], 0);
-    repo.write(
-        "tipar.toml",
-        r#"
-[[rules]]
-id = "no-log"
-kind = "ast"
-paths = ["**/*.ts"]
-pattern = "console.log($$$ARGS)"
-fix = "Use logger"
-"#,
-    );
-    repo.write("src/app.ts", "// console.log(0)\nconsole.log(1, 2);\n");
-    repo.git(&["add", "."]);
-    repo.write("src/app.ts", "logger.info(1, 2);\n");
-    repo.check(&[], 0);
     repo.write("tipar.toml", "invalid toml");
+    repo.write("policy.toml", "");
+    fs::remove_file(repo.0.path().join("a.dump")).unwrap();
     let staged = repo.check(&["--staged"], 1);
     assert_eq!(staged["scope"], "staged");
-    let findings = staged["diagnostics"].as_array().unwrap();
-    assert_eq!(findings.len(), 1);
-    let finding = &findings[0];
-    assert_eq!(finding["id"], "no-log");
-    assert_eq!(finding["fix"], "Use logger");
-    assert_eq!(finding["path"], "src/app.ts");
-    assert_eq!(finding["line"], 2);
-    assert_eq!(finding["column"], 1);
-
-    repo.run("git", &["commit", "-m", "blocked"], 1);
-    repo.git(&["add", "src/app.ts"]);
-    repo.write("src/app.ts", "console.log(3);\n");
-    repo.git(&["commit", "-m", "fixed"]);
-}
-
-#[test]
-fn ast_reports_calls_but_not_strings_or_comments_in_tsx_and_go() {
-    let repo = Repo::new();
-    repo.write(
-        "tipar.toml",
-        r#"
-[[rules]]
-id = "no-log"
-kind = "ast"
-paths = ["**/*.tsx"]
-pattern = "console.log($$$ARGS)"
-fix = "Use logger"
-
-[[rules]]
-id = "no-print"
-kind = "ast"
-paths = ["**/*.go"]
-pattern = "fmt.Println($$$ARGS)"
-fix = "Use logger"
-"#,
-    );
-    repo.write(
-        "app.tsx",
-        r#"const view = <p>{"console.log(0)"}</p>;
-// console.log(1)
-if (view) {
-  console.log(view, 2);
-}
-"#,
-    );
-    repo.write(
-        "main.go",
-        r#"package main
-import "fmt"
-func main() {
-    // fmt.Println(0)
-    text := "fmt.Println(1)"
-    fmt.Println(text, 2)
-}
-"#,
-    );
-    let result = repo.check(&[], 1);
-    let findings = result["diagnostics"].as_array().unwrap();
-    assert_eq!(findings.len(), 2);
-    for (path, line, column) in [("app.tsx", 4, 3), ("main.go", 6, 5)] {
-        let finding = findings.iter().find(|f| f["path"] == path).unwrap();
-        assert_eq!(finding["line"], line, "{path}");
-        assert_eq!(finding["column"], column, "{path}");
-    }
+    let finding = &staged["diagnostics"][0];
+    assert_eq!(finding["id"], "no-dumps");
+    assert_eq!(finding["fix"], "Remove the dump");
+    assert_eq!(finding["path"], "a.dump");
+    repo.run("git", &["hook", "run", "pre-commit"], 1);
+    repo.git(&["add", "a.dump"]);
+    repo.git(&["hook", "run", "pre-commit"]);
 }
 
 #[test]
@@ -293,32 +189,65 @@ fix = "Check formatting"
 }
 
 #[test]
-fn go_vet_plans_only_packages_remaining_in_the_selected_scope() {
+fn deletions_trigger_only_surviving_matching_dirs_and_project_commands() {
     let repo = Repo::new();
     repo.write(
         "tipar.toml",
         r#"
 [[rules]]
-id = "vet"
-kind = "go-vet"
-paths = ["**/*.go"]
-fix = "Fix vet findings"
+id = "dirs"
+paths = ["**/*.in"]
+program = "check"
+args = ["{dirs}"]
+
+[[rules]]
+id = "project"
+paths = ["**/*.in"]
+program = "check"
+
+[[rules]]
+id = "files"
+paths = ["**/*.in"]
+program = "check"
+args = ["{files}", "{dirs}"]
+
+[[rules]]
+id = "forbid"
+kind = "forbid"
+paths = ["**/*.in"]
 "#,
     );
-    repo.write("gone/a.go", "package gone\n");
-    repo.write("kept/a.go", "package kept\n");
-    repo.write("kept/b.go", "package kept\n");
+    let deleted = ["gone/a.in", "kept/a.in", "other/a.in"];
+    for path in deleted {
+        repo.write(path, "");
+    }
     repo.git(&["add", "."]);
-    repo.git(&["commit", "-m", "baseline"]);
-    repo.git(&["rm", "gone/a.go", "kept/a.go"]);
-
-    let staged = ["--dry-run", "--staged"];
-    let args = |flags: &[&str]| repo.check(flags, 0)["jobs"][0]["invocation"]["args"].clone();
-    assert_eq!(args(&staged), json!(["vet", "./kept"]));
-
-    repo.write("gone/a.go", "package gone\n");
-    assert_eq!(args(&["--dry-run"]), json!(["vet", "./gone", "./kept"]));
-    assert_eq!(args(&staged), json!(["vet", "./kept"]));
+    for path in deleted {
+        fs::remove_file(repo.0.path().join(path)).unwrap();
+    }
+    repo.write("gone/a.in/config.out", "");
+    repo.write("kept/b.in", "");
+    repo.write("other/b.out", "");
+    repo.write("other/nested/b.in", "");
+    let plan = repo.check(&["--dry-run"], 0);
+    let jobs = &plan["jobs"];
+    assert_eq!(
+        jobs[0]["files"],
+        json!(["kept/a.in", "kept/b.in", "other/nested/b.in"])
+    );
+    assert_eq!(
+        jobs[0]["invocation"]["args"],
+        json!(["./kept", "./other/nested"])
+    );
+    assert_eq!(jobs[1]["files"].as_array().unwrap().len(), 5);
+    for job in [&jobs[2], &jobs[3]] {
+        assert_eq!(job["files"], json!(["kept/b.in", "other/nested/b.in"]));
+    }
+    let all = repo.check(&["--all", "--dry-run"], 0);
+    assert_eq!(
+        all["jobs"][0]["files"],
+        json!(["kept/b.in", "other/nested/b.in"])
+    );
 }
 
 #[test]
@@ -329,17 +258,16 @@ fn dry_run_groups_files_without_running_the_command() {
         r#"
 [[rules]]
 id = "record"
-kind = "command"
 paths = ["web/**/*.ts"]
-fix = "Check files"
 cwd = "web"
 program = "sh"
-args = ["record.sh", "{files}"]
+args = ["record.sh", "{files}", "x{dirs}", "{dirs}"]
 "#,
     );
     repo.write("web/record.sh", "printf '%s\\n' \"$#\" \"$@\" >> log\n");
     repo.write("web/-flag.ts", "");
     repo.write("web/src/a b;$.ts", "");
+    repo.write("web/src/z.ts", "");
     repo.write("other.ts", "");
 
     let preview = repo.tipar(&["check", "--dry-run", "--all"], 0);
@@ -356,57 +284,21 @@ args = ["record.sh", "{files}"]
     assert_eq!(invocation["program"], "sh");
     assert_eq!(
         invocation["args"],
-        json!(["record.sh", "./-flag.ts", "./src/a b;$.ts"])
+        json!([
+            "record.sh",
+            "./-flag.ts",
+            "./src/a b;$.ts",
+            "./src/z.ts",
+            "x{dirs}",
+            ".",
+            "./src"
+        ])
     );
     repo.check(&[], 0);
-    assert_eq!(repo.read("web/log"), "2\n./-flag.ts\n./src/a b;$.ts\n");
-}
-
-#[cfg(unix)]
-#[test]
-fn eslint_runs_the_project_binary() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let repo = Repo::new();
-    repo.write(
-        "tipar.toml",
-        r#"
-[[rules]]
-id = "lint"
-kind = "eslint"
-paths = ["web/**/*.ts"]
-cwd = "web"
-fix = "Run eslint"
-"#,
+    assert_eq!(
+        repo.read("web/log"),
+        "6\n./-flag.ts\n./src/a b;$.ts\n./src/z.ts\nx{dirs}\n.\n./src\n"
     );
-    repo.write("web/app.ts", "");
-    let eslint = "web/node_modules/.bin/eslint";
-    repo.write(
-        eslint,
-        r#"#!/bin/sh
-printf '%s\n' "$@" > lint-args
-printf '[{"filePath":"%s/app.ts","messages":[{"severity":1,"message":"File ignored because no matching configuration was supplied."}]}]\n' "$PWD"
-"#,
-    );
-    fs::set_permissions(
-        repo.0.path().join(eslint),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    repo.check(&[], 0);
-    assert!(repo.read("web/lint-args").lines().any(|s| s == "./app.ts"));
-
-    repo.write("web/other.ts", "");
-    let incomplete = repo.check(&[], 2);
-    assert!(
-        incomplete["diagnostics"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("other.ts")
-    );
-
-    repo.write(eslint, "#!/bin/sh\necho '[]'\n");
-    repo.check(&[], 2);
 }
 
 #[test]
@@ -417,16 +309,14 @@ fn duplicate_project_checks_explain_how_to_combine_their_paths() {
         r#"
 [[rules]]
 id = "sources"
-kind = "tsc"
+program = "check"
 cwd = "web"
 paths = ["**/*.ts"]
-fix = "Fix type errors."
 [[rules]]
 id = "views"
-kind = "tsc"
+program = "check"
 cwd = "./web"
 paths = ["**/*.tsx"]
-fix = "Fix type errors."
 "#,
     );
     let result = repo.check(&["--dry-run"], 2);
@@ -459,9 +349,148 @@ fix = "Install the tool"
 }
 
 #[test]
-fn invalid_config_reports_a_json_error() {
+fn command_failure_preserves_both_streams_without_a_fix() {
     let repo = Repo::new();
-    repo.write("tipar.toml", "[[rules]]\nkind = 'unknown'\n");
-    let result = repo.check(&[], 2);
-    assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()));
+    repo.write(
+        "tipar.toml",
+        r#"
+[[rules]]
+id = "check"
+paths = ["input"]
+program = "sh"
+args = ["-c", "echo '[{}]'; echo details >&2; exit 7"]
+"#,
+    );
+    repo.write("input", "");
+    let rules = repo.tipar(&["rules"], 0);
+    repo.write("tipar.toml", &rules);
+    let check = repo.check(&[], 1);
+    let finding = &check["diagnostics"][0];
+    assert!(finding["fix"].is_null());
+    assert!(
+        finding["message"]
+            .as_str()
+            .unwrap()
+            .contains("[{}]\ndetails")
+    );
+    assert!(!repo.tipar(&["check"], 1).contains("Fix:"));
+}
+
+#[test]
+fn invalid_rules_fail_even_without_matches() {
+    let repo = Repo::new();
+    for (fields, expected) in [
+        ("pattern = ' '", "blank"),
+        (
+            "pattern = 'a()'\nprogram = 'cmd'",
+            "either pattern or program",
+        ),
+        ("pattern = 'a()'\ncwd = '.'", "cwd"),
+        ("pattern = 'a()'\nargs = []", "args"),
+        ("kind = 'ast'", "pattern"),
+        ("kind = 'go-vet'", "go-vet"),
+        ("kind = 'forbid'\nprogram = 'cmd'", "program"),
+        ("program = 'cmd'\nother = 1", "other"),
+        ("program = 'cmd'\nfix = ' '", "fix"),
+        ("program = 'cmd'\ncwd = '../outside'", "cwd"),
+        ("", "program"),
+    ] {
+        repo.write(
+            "tipar.toml",
+            &format!("[[rules]]\nid = 'bad'\npaths = ['absent']\n{fields}"),
+        );
+        let result = repo.check(&[], 2);
+        assert!(
+            result["error"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn staged_patterns_read_both_rules_and_partial_edits_from_the_index() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        r#"
+[[rules]]
+id = "business-clock"
+paths = ["src/**/*.ts"]
+pattern = "Date.now()"
+fix = "Use businessNow() instead."
+"#,
+    );
+    repo.write("src/time.ts", "// Date.now()\n  Date.now();\n");
+    repo.git(&["add", "."]);
+    repo.write("src/time.ts", "businessNow();\n");
+    repo.check(&[], 0);
+    repo.write("tipar.toml", "# no active rules");
+    let staged = repo.check(&["--staged"], 1);
+    assert_eq!(
+        staged["diagnostics"],
+        json!([{
+            "id": "business-clock", "path": "src/time.ts", "line": 2, "column": 3,
+            "message": "matched Date.now()", "fix": "Use businessNow() instead."
+        }])
+    );
+    let text = repo.tipar(&["check", "--staged"], 1);
+    assert!(text.contains("src/time.ts:2:3: business-clock"));
+    assert!(text.contains("Fix: Use businessNow() instead."));
+}
+
+#[test]
+fn structural_rules_match_calls_across_bundled_grammars() {
+    let repo = Repo::new();
+    repo.write(
+        "tipar.toml",
+        r#"
+[[rules]]
+id = "calls"
+kind = "ast"
+paths = ["src/**"]
+pattern = "log($$$ARGS)"
+"#,
+    );
+    let sources = [
+        ("a.go", "package app\nfunc main() { log(1) }\n"),
+        ("b.js", "const text = 'log(1)'; log(2);"),
+        ("c.py", "# log(1)\nlog(2, 3)\n"),
+        ("d.rs", "fn main() { log(1); }"),
+        ("e.ts", "const n: number = 1; log(n);"),
+        ("f.tsx", "const el = <p>{log(1)}</p>;"),
+    ];
+    for (name, source) in sources {
+        repo.write(&format!("src/{name}"), source);
+    }
+    let check = repo.check(&[], 1);
+    let findings = check["diagnostics"].as_array().unwrap();
+    assert_eq!(findings.len(), sources.len(), "{check}");
+    for (finding, (name, _)) in findings.iter().zip(sources) {
+        assert_eq!(finding["path"], format!("src/{name}"));
+        assert!(finding["fix"].is_null());
+    }
+}
+
+#[test]
+fn pattern_errors_are_contextual_and_only_reported_when_scanning() {
+    let repo = Repo::new();
+    for (file, pattern, expected) in [
+        ("a.ts", "call(1 + )", "invalid"),
+        ("b.unsupported", "call()", "unsupported"),
+    ] {
+        repo.write(
+            "tipar.toml",
+            &format!("[[rules]]\nid = 'scan'\npaths = ['{file}']\npattern = '{pattern}'"),
+        );
+        repo.write(file, "call();");
+        repo.tipar(&["rules"], 0);
+        let preview = repo.check(&["--dry-run"], 0);
+        assert!(preview["jobs"][0]["invocation"].is_null());
+        let check = repo.check(&[], 2);
+        let message = check["diagnostics"][0]["message"].as_str().unwrap();
+        assert!(
+            message.contains(expected) && message.contains(file),
+            "{message}"
+        );
+    }
 }

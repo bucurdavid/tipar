@@ -13,8 +13,8 @@ pub(crate) enum Scope {
 pub(crate) struct Rule {
     pub id: String,
     pub paths: Vec<String>,
-    pub fix: String,
-    #[serde(flatten)]
+    pub fix: Option<String>,
+    #[serde(flatten, deserialize_with = "deserialize_check")]
     pub check: Check,
 }
 
@@ -25,18 +25,6 @@ pub(crate) enum Check {
     Ast {
         pattern: String,
     },
-    Eslint {
-        #[serde(default = "root")]
-        cwd: PathBuf,
-    },
-    Tsc {
-        #[serde(default = "root")]
-        cwd: PathBuf,
-    },
-    GoVet {
-        #[serde(default = "root")]
-        cwd: PathBuf,
-    },
     Command {
         #[serde(default = "root")]
         cwd: PathBuf,
@@ -44,6 +32,21 @@ pub(crate) enum Check {
         #[serde(default)]
         args: Vec<String>,
     },
+}
+
+fn deserialize_check<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Check, D::Error> {
+    let mut fields = toml::Table::deserialize(input)?;
+    let default_kind = if fields.contains_key("pattern") {
+        "ast"
+    } else {
+        "command"
+    };
+    fields.entry("kind").or_insert_with(|| default_kind.into());
+    fields.try_into().map_err(|error| {
+        serde::de::Error::custom(format!(
+            "{error}. Set either pattern or program, or use kind = \"forbid\" for a path rule"
+        ))
+    })
 }
 
 fn root() -> PathBuf {

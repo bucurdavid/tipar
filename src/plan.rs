@@ -49,34 +49,28 @@ pub(crate) fn rules(scope: Scope) -> Result<Vec<Rule>> {
         let id = &rule.id;
         ensure!(!id.trim().is_empty(), "rule id cannot be blank");
         ensure!(ids.insert(id), "duplicate rule id: {id}");
-        ensure!(!rule.fix.trim().is_empty(), "{id}: fix cannot be blank");
-        match &mut rule.check {
-            Check::Forbid {} => {}
-            Check::Ast { pattern } => {
-                ensure!(!pattern.trim().is_empty(), "{id}: pattern cannot be blank")
-            }
-            Check::Eslint { cwd }
-            | Check::Tsc { cwd }
-            | Check::GoVet { cwd }
-            | Check::Command { cwd, .. } => {
-                ensure!(
-                    repo_relative(cwd),
-                    "{id}: invalid cwd {cwd:?}, expected a repository path without '..'"
-                );
-                if let Ok(relative) = cwd.strip_prefix(".")
-                    && !relative.as_os_str().is_empty()
-                {
-                    *cwd = relative.to_owned();
-                }
-                if let Some(other) = commands.insert(&rule.check, id) {
-                    anyhow::bail!(
-                        "{id} and {other} run the same check. Combine their paths in one rule."
-                    );
-                }
-            }
+        if let Some(fix) = &rule.fix {
+            ensure!(!fix.trim().is_empty(), "{id}: fix cannot be blank");
         }
-        if let Check::Command { program, .. } = &rule.check {
+        if let Check::Ast { pattern } = &rule.check {
+            ensure!(!pattern.trim().is_empty(), "{id}: pattern cannot be blank");
+        }
+        if let Check::Command { cwd, program, .. } = &mut rule.check {
             ensure!(!program.trim().is_empty(), "{id}: program cannot be blank");
+            ensure!(
+                repo_relative(cwd),
+                "{id}: invalid cwd {cwd:?}, expected a repository path without '..'"
+            );
+            if let Ok(relative) = cwd.strip_prefix(".")
+                && !relative.as_os_str().is_empty()
+            {
+                *cwd = relative.to_owned();
+            }
+            if let Some(other) = commands.insert(&rule.check, id) {
+                anyhow::bail!(
+                    "{id} and {other} run the same check. Combine their paths in one rule."
+                );
+            }
         }
         globs(rule)?;
     }
@@ -117,38 +111,48 @@ pub(crate) fn build<'a>(
     scope: Scope,
 ) -> Result<Vec<Job<'a>>> {
     let mut jobs = Vec::new();
-    let mut go_packages = None;
+    let mut snapshot = None;
     for rule in rules {
-        let project = match &rule.check {
-            Check::Tsc { .. } | Check::GoVet { .. } => true,
-            Check::Command { args, .. } => !args.iter().any(|arg| arg == "{files}"),
-            _ => false,
-        };
         let paths = globs(rule)?;
-        let mut files = Vec::new();
-        for change in changes {
-            if (!project && change.deleted) || !paths.is_match(&change.path) {
-                continue;
-            }
-            if change.deleted && matches!(rule.check, Check::GoVet { .. }) {
-                let packages = match &go_packages {
-                    Some(packages) => packages,
-                    None => go_packages.insert(git::go_packages(scope)?),
-                };
-                let dir = Path::new(&change.path)
-                    .parent()
-                    .context("missing Go package directory")?;
-                if !packages.contains(dir) {
-                    continue;
+        let mut matches: Vec<_> = changes
+            .iter()
+            .filter(|change| paths.is_match(&change.path))
+            .collect();
+        if matches.iter().any(|change| change.deleted) {
+            match &rule.check {
+                Check::Forbid {} | Check::Ast { .. } => matches.retain(|change| !change.deleted),
+                Check::Command { args, .. } if args.iter().any(|arg| arg == "{files}") => {
+                    matches.retain(|change| !change.deleted);
                 }
+                Check::Command { args, .. } if args.iter().any(|arg| arg == "{dirs}") => {
+                    let present = match &snapshot {
+                        Some(files) => files,
+                        None => snapshot.insert(git::files(scope)?),
+                    };
+                    let dirs: HashSet<_> = present
+                        .iter()
+                        .filter(|file| paths.is_match(file))
+                        .filter_map(|file| Path::new(file).parent())
+                        .collect();
+                    matches.retain(|change| {
+                        !change.deleted
+                            || Path::new(&change.path)
+                                .parent()
+                                .is_some_and(|dir| dirs.contains(dir))
+                    });
+                }
+                Check::Command { .. } => {}
             }
-            files.push(change.path.clone());
         }
+        let files: Vec<_> = matches
+            .into_iter()
+            .map(|change| change.path.clone())
+            .collect();
         if !files.is_empty() {
             jobs.push(Job {
                 rule,
                 id: &rule.id,
-                invocation: engines::prepare(rule, &files)
+                invocation: engines::prepare(&rule.check, &files)
                     .with_context(|| format!("{}: cannot prepare check", rule.id))?,
                 files,
             });

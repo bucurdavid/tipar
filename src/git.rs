@@ -1,6 +1,6 @@
 use crate::model::Scope;
 use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -86,48 +86,31 @@ pub fn changes(scope: Scope) -> Result<Vec<Change>> {
             Scope::Worktree => disk == b'D' || index == b'D',
         };
         // A staged deletion and an untracked replacement share the same path.
-        *paths.entry(path).or_insert(true) &= deleted;
+        *paths.entry(path.to_owned()).or_insert(true) &= deleted;
     }
-    let files;
     if scope == Scope::All {
-        files = git(&[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])?;
-        for path in files.split_terminator('\0') {
-            if present(path)? {
-                paths.insert(path, false);
-            }
+        for path in files(scope)? {
+            paths.insert(path, false);
         }
     }
     Ok(paths
         .into_iter()
-        .map(|(path, deleted)| Change {
-            path: path.to_owned(),
-            deleted,
-        })
+        .map(|(path, deleted)| Change { path, deleted })
         .collect())
 }
 
-pub fn go_packages(scope: Scope) -> Result<HashSet<PathBuf>> {
+pub fn files(scope: Scope) -> Result<Vec<String>> {
     let mut args = vec!["ls-files", "-z", "--cached"];
     if scope != Scope::Staged {
         args.extend(["--others", "--exclude-standard"]);
     }
-    args.extend(["--", "*.go"]);
-    let mut packages = HashSet::new();
+    let mut files = Vec::new();
     for path in git(&args)?.split_terminator('\0') {
         if scope == Scope::Staged || present(path)? {
-            let dir = Path::new(path)
-                .parent()
-                .context("missing Go package directory")?;
-            packages.insert(dir.to_owned());
+            files.push(path.to_owned());
         }
     }
-    Ok(packages)
+    Ok(files)
 }
 
 pub fn require_clean_worktree() -> Result<()> {
@@ -165,11 +148,14 @@ fn present(path: &str) -> Result<bool> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error).with_context(|| format!("cannot inspect {path}")),
         };
-        if parts.peek().is_some() && !metadata.is_dir() {
+        if parts.peek().is_none() {
+            return Ok(metadata.is_file() || metadata.is_symlink());
+        }
+        if !metadata.is_dir() {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(false)
 }
 
 pub fn read(scope: Scope, path: &str) -> Result<String> {

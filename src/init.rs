@@ -15,89 +15,13 @@ fn regular_file(path: &str) -> Result<bool> {
     }
 }
 
-fn detect_eslint() -> Result<bool> {
-    for name in [
-        "eslint.config.js",
-        "eslint.config.mjs",
-        "eslint.config.cjs",
-        "eslint.config.ts",
-        "eslint.config.mts",
-        "eslint.config.cts",
-        ".eslintrc",
-        ".eslintrc.js",
-        ".eslintrc.cjs",
-        ".eslintrc.yaml",
-        ".eslintrc.yml",
-        ".eslintrc.json",
-    ] {
-        if regular_file(name)? {
-            return Ok(true);
-        }
-    }
-    if regular_file("package.json")? {
-        let data = fs::read("package.json")?;
-        if let Ok(pkg) = serde_json::from_slice::<serde_json::Value>(&data) {
-            return Ok(pkg
-                .get("eslintConfig")
-                .is_some_and(serde_json::Value::is_object));
-        }
-    }
-    Ok(false)
-}
-
-fn starter() -> Result<String> {
-    let mut rules = String::from(
-        r#"[[rules]]
-id = "no-env"
-kind = "forbid"
-paths = ["**/.env"]
-fix = "Keep .env local. Remove it from the index and add it to .gitignore."
-"#,
-    );
-    let mut tools = Vec::new();
-    if detect_eslint()? {
-        tools.push("ESLint");
-        rules.push_str(
-            r#"
-[[rules]]
-id = "eslint"
-kind = "eslint"
-paths = ["**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}"]
-fix = "Fix the ESLint diagnostics in the changed files."
-"#,
-        );
-    }
-    if regular_file("tsconfig.json")? {
-        tools.push("TypeScript");
-        rules.push_str(
-            r#"
-[[rules]]
-id = "tsc"
-kind = "tsc"
-paths = ["**/*.{ts,tsx,mts,cts}", "tsconfig.json"]
-fix = "Resolve the type errors reported by tsc."
-"#,
-        );
-    }
-    if regular_file("go.mod")? {
-        tools.push("Go");
-        rules.push_str(
-            r#"
-[[rules]]
-id = "go-vet"
-kind = "go-vet"
-paths = ["**/*.go"]
-fix = "Fix the go vet diagnostics in the affected packages."
-"#,
-        );
-    }
-    if tools.is_empty() {
-        println!("No ESLint, TypeScript, or Go configuration found at the repository root.");
-    } else {
-        println!("Detected: {}", tools.join(", "));
-    }
-    Ok(rules)
-}
+const STARTER: &str = r#"# Set paths relative to the Git root and choose a project command.
+# [[rules]]
+# id = "check"
+# paths = ["**/*"]
+# program = "your-command"
+# args = ["{files}"] # Use "{dirs}" for directories or omit args to run once without paths.
+"#;
 
 fn check_hook_location() -> Result<()> {
     ensure!(
@@ -154,12 +78,11 @@ pub fn run(hook: bool, skill: bool) -> Result<()> {
     if hook {
         check_hook_location()?;
     }
-    let rules = starter()?;
     if regular_file("tipar.toml")? {
         println!("Kept the existing tipar.toml.");
     } else {
-        install("tipar.toml", &rules)?;
-        println!("Created tipar.toml.");
+        install("tipar.toml", STARTER)?;
+        println!("Created tipar.toml. Uncomment and edit the example to enable a check.");
     }
     if hook {
         directory(".git/hooks")?;

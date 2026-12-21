@@ -1,99 +1,117 @@
-# Tipar v0.1
+# Tipar
 
-Tipar checks changed files against project rules and tells you how to fix each finding.
+Tipar checks code patterns and runs project commands on changed paths.
+By default, `tipar check` selects staged and unstaged changes plus untracked
+files that Git doesn't ignore.
 
-## Quick start
+## Set up a project
 
-Install Rust 1.90 or later, Git, and a C compiler. From the Tipar source directory, run:
+You need Git, Rust 1.90 or later, and a C/C++ toolchain to build Tipar.
+Run `cargo install --path . --locked` from the Tipar source directory.
+In your project, run `tipar init`. It creates a commented `tipar.toml` at the Git root with no active rules.
 
-```sh
-cargo install --path . --locked
-```
+Rules can run arbitrary programs. Review the config, included files, and
+commands before you run checks or install a hook.
 
-Rules can run arbitrary programs. Only run checks or install a hook in a repository you trust.
-From your project's Git root, run `tipar init` and review the generated `tipar.toml`.
-Then check your changes:
-
-```sh
-tipar check
-```
-
-The starter config forbids `**/.env`.
-It adds checks when it finds an ESLint config, `tsconfig.json`, or `go.mod` at the root.
-
-`tipar init [--hook] [--skill]` never overwrites existing files.
-
-- `--hook` writes `.git/hooks/pre-commit` to run `tipar check --staged`.
-  Git must be able to find `tipar` on `PATH`.
-- `--skill` writes `.agents/skills/tipar/SKILL.md`.
-
-## Choose what to check
-
-`tipar rules [--json]` lists the configured rules.
-
-`tipar check [--staged|--all] [--dry-run] [--json]` checks whole files, including unchanged lines.
-By default, Tipar selects staged and unstaged changes plus untracked files that Git doesn't ignore.
-
-- `--all` selects all tracked files and nonignored untracked files.
-- `--staged` selects staged changes and reads the config and AST inputs from the Git index.
-- `--dry-run` lists the matching checks, files, and commands without running the checks.
-
-With `--staged`, external commands run in the working tree, not an isolated copy.
-Tipar refuses to run them if you have unstaged changes, nonignored untracked files,
-or index flags that hide changes from Git, including sparse checkouts.
-Use read-only commands. Tipar checks for changes after each command, but does not undo them.
-Commands can still read ignored files such as installed dependencies.
-
-## Write rules in `tipar.toml`
-
-Each `[[rules]]` entry requires `id`, `kind`, `paths`, and `fix`.
-Write `fix` as the instruction you want to see when the rule fails.
-For the same tool and working directory, combine the paths in one rule.
-Custom commands with different arguments count as different checks.
+Add rules to `tipar.toml`, then run `tipar check`:
 
 ```toml
 [[rules]]
-id = "no-debug-logs"
-kind = "ast"
-paths = ["web/**/*.ts", "web/**/*.tsx"]
-pattern = "console.log($$$ARGS)"
-fix = "Remove the debug log or use the project logger."
+id = "business-clock"
+paths = ["src/**/*.ts"]
+pattern = "Date.now()"
+fix = "Use businessNow() instead."
 
 [[rules]]
-id = "format-web"
-kind = "command"
-paths = ["web/**/*.ts", "web/**/*.tsx"]
-cwd = "web"
-program = "./node_modules/.bin/prettier"
-args = ["--check", "{files}"]
-fix = "Run Prettier with --write on the listed files."
+id = "vet"
+paths = ["backend/**/*.go"]
+cwd = "backend"
+program = "go"
+args = ["vet", "{dirs}"]
+
+[[rules]]
+id = "lint"
+paths = ["web/**/*.{js,ts}"]
+program = "biome"
+args = ["check", "{files}"]
+fix = "Correct the reported lint and formatting errors."
 ```
 
-Globs in `paths` start at the Git root. `web/*.ts` matches files directly under `web`.
-`web/**/*.ts` also matches files in subdirectories.
-To share rules, add `include = ["rules/shared.toml"]` before the first `[[rules]]`.
+`tipar init --hook` installs a local pre-commit hook that runs `tipar check --staged`.
+Stage the config and make sure Git can find `tipar` on `PATH`.
+`tipar init --skill` writes `.agents/skills/tipar/SKILL.md`.
+Neither option replaces existing files.
+
+## Configure rules
+
+Give each rule a unique `id` and a list of `paths`. Globs start at the Git root.
+`*` matches within a directory. `**` spans directories. An optional `fix` gives
+advice on failure. Tipar never applies it.
+
+Use `pattern` to match syntax in existing files. The example catches calls to
+`Date.now()`, not comments or strings. Tipar embeds ast-grep, so you need no
+separate install. The library selects a grammar by file extension. Unsupported
+files and invalid patterns fail the check. Findings include the file, line, and column.
+
+Use `program` instead of `pattern` to run a command once per matching rule.
+Set `cwd` relative to the root or omit it to run at the root. `args` defaults to `[]`.
+Combine paths if two rules use the same command, arguments, and working directory.
+
+Tipar passes arguments literally without a shell. Two whole arguments have special meanings:
+
+- `{files}` passes each matching file as a separate argument, such as `./src/a b.ts`.
+- `{dirs}` passes each distinct direct parent directory, such as `.` or `./src`.
+
+Both lists are sorted and relative to `cwd`. Matched paths must be under `cwd`
+when you use either argument. `{files}` skips deletions, even alongside `{dirs}`.
+With `{dirs}` alone, a deletion counts only if another matching file remains
+directly in that directory in the selected snapshot. Without either argument,
+even a deletion triggers the command. A rename counts as a deletion and an addition.
+
+Use `kind = "forbid"` with `id`, `paths`, and optional `fix` to report matching
+paths without a command. It ignores deletions.
+To share rules, put `include = ["rules/shared.toml"]` before the first `[[rules]]`.
 Included files must be local and cannot include other files.
 
-- `forbid` reports matching paths.
-- `ast` matches a syntax `pattern` in `.ts`, `.tsx`, or `.go` files.
-  The example matches `console.log` calls with any number of arguments.
-- `command` runs `program` with optional `args` without a shell.
-- `eslint` runs the project's local ESLint once on the matching files.
-  ESLint warnings and project exclusions do not block a commit.
-- `tsc` runs the project's local `tsc --noEmit` once.
-- `go-vet` runs `go vet` once for all affected directories.
+### Migrate existing rules
 
-External commands use the Git root unless you set `cwd`. Files passed to a command
-must be under `cwd`. In a `command` rule, use `"{files}"` as a whole argument.
-Tipar replaces it with one argument per file, relative to `cwd` and prefixed with `./`.
-For example, `web/src/app.ts` becomes `./src/app.ts` above.
-Without `"{files}"`, the command runs once per matching rule, even for deletions.
+Both `kind = "ast"` and `kind = "command"` still work. Replace the removed
+`eslint`, `tsc`, and `go-vet` kinds with commands for installed tools.
 
-## Results
+If you already use `sgconfig.yml` and have `ast-grep` installed, run your
+existing YAML rules with a command:
 
-`tipar check --json` returns `{scope, jobs, diagnostics}`. Each diagnostic has
-`id`, `fix`, `message`, `path`, `line`, and `column`. A tool that fails to run
-produces a diagnostic. Errors that stop the entire check return `{error}` instead.
+```toml
+[[rules]]
+id = "syntax"
+paths = ["src/**/*.ts"]
+program = "ast-grep"
+args = ["scan", "{files}"]
+```
 
-Exit codes are `0` for a pass, nothing to check, or a successful dry run,
-`1` for findings, and `2` for configuration or runtime errors.
+To block a commit, set the severity in the ast-grep YAML rule:
+
+```yaml
+severity: error
+```
+
+Warnings alone do not block a commit.
+
+## Run checks
+
+`tipar rules [--json]` lists the configured rules. `tipar check` accepts these options:
+
+- `--all` selects all present tracked files and nonignored untracked files.
+- `--staged` selects staged changes and reads rules, includes, and pattern inputs from the Git index.
+- `--dry-run` previews matching files and commands without running checks.
+- `--json` returns `{scope, jobs, diagnostics}` or `{error}` if the whole check fails.
+
+Staged commands run in the working tree. Tipar checks for unstaged changes,
+nonignored untracked files, and index flags that hide edits before the first
+command and after each command. Use read-only checks. Tipar does not undo
+changes, and commands can still read ignored files.
+
+Tipar reports failed commands' stdout and stderr without parsing them.
+Exit code `0` means the checks passed, nothing matched, or the preview succeeded.
+`1` means a pattern match, a forbidden path, or a failed command.
+`2` means invalid configuration or a check that could not run.

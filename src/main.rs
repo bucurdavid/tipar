@@ -107,7 +107,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
 #[derive(Serialize)]
 struct Diagnostic<'a> {
     id: &'a str,
-    fix: &'a str,
+    fix: Option<&'a str>,
     #[serde(flatten)]
     finding: Finding,
 }
@@ -122,17 +122,17 @@ fn check(scope: Scope, dry_run: bool, json: bool) -> Result<ExitCode> {
             git::require_clean_worktree()?;
         }
         for job in &jobs {
-            let findings = match engines::run(job.rule, &job.files, scope, job.invocation.as_ref())
-            {
-                Ok(findings) => findings,
-                Err(error) => {
-                    runtime_error = true;
-                    vec![Finding {
-                        message: format!("{error:#}"),
-                        ..Finding::default()
-                    }]
-                }
-            };
+            let findings =
+                match engines::run(&job.rule.check, &job.files, scope, job.invocation.as_ref()) {
+                    Ok(findings) => findings,
+                    Err(error) => {
+                        runtime_error = true;
+                        vec![Finding {
+                            message: format!("{error:#}"),
+                            ..Finding::default()
+                        }]
+                    }
+                };
             if scope == Scope::Staged && job.invocation.is_some() {
                 git::require_clean_worktree().with_context(|| {
                     format!("{} changed the worktree during a staged check", job.rule.id)
@@ -140,7 +140,7 @@ fn check(scope: Scope, dry_run: bool, json: bool) -> Result<ExitCode> {
             }
             diagnostics.extend(findings.into_iter().map(|finding| Diagnostic {
                 id: &job.rule.id,
-                fix: &job.rule.fix,
+                fix: job.rule.fix.as_deref(),
                 finding,
             }));
         }
@@ -176,18 +176,15 @@ fn print_diagnostic(diagnostic: &Diagnostic<'_>) {
     let finding = &diagnostic.finding;
     if let Some(path) = &finding.path {
         print!("{path}");
-        if let Some(line) = finding.line {
-            print!(":{line}");
-            if let Some(column) = finding.column {
-                print!(":{column}");
-            }
+        if let (Some(line), Some(column)) = (finding.line, finding.column) {
+            print!(":{line}:{column}");
         }
         print!(": ");
     }
-    println!(
-        "{}: {}\n  Fix: {}",
-        diagnostic.id, finding.message, diagnostic.fix
-    );
+    println!("{}: {}", diagnostic.id, finding.message);
+    if let Some(fix) = diagnostic.fix {
+        println!("  Fix: {fix}");
+    }
 }
 
 fn print_plan(scope: Scope, jobs: &[Job<'_>]) {
