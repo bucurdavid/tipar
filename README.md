@@ -1,14 +1,33 @@
 # Tipar
 
-Keep project conventions in `tipar.toml` at the Git root.
+<!-- [![skills.sh](https://skills.sh/b/bucurdavid/tipar)](https://skills.sh/bucurdavid/tipar) -->
+
+Turn recurring code review comments into checks your team and coding agents can run.
 
 - `tipar context` shows **requirements** for the files you plan to edit.
 - `tipar check` runs **rules** on changed files and suggests fixes for violations.
 
+![Tipar explains why retries must keep the original invoice date, catches Date.now(), and passes after the code uses invoice.issuedAt.](docs/demo.gif)
+
+Run `./examples/demo.sh` from this checkout to try the [billing example](examples/billing.toml)
+in a temporary Git repository.
+
 ## Install
 
-Tipar requires Git. [Download the Apple Silicon build](https://github.com/bucurdavid/tipar/releases/latest)
-or build from this checkout with Rust 1.90+ and a C/C++ toolchain:
+Tipar requires Git. From this checkout, use the [GitHub CLI](https://cli.github.com/)
+to install the [latest release](https://github.com/bucurdavid/tipar/releases/latest):
+
+```sh
+./install.sh
+```
+
+The installer selects a Linux (x86-64 or ARM64) or Apple Silicon archive
+and checks its SHA-256 digest. Add `~/.local/bin` to `PATH` or set
+`TIPAR_BIN_DIR` to install elsewhere. For offline installation, pass the
+directory containing the archive and `SHA256SUMS` to `./install.sh`.
+
+If the release lacks a build for your platform, build from source with
+Rust 1.90+ and a C/C++ toolchain:
 
 ```sh
 cargo install --path . --locked
@@ -27,35 +46,23 @@ npx skills add bucurdavid/tipar --skill tipar -g
 For one project, run `tipar init --skill` instead. It installs the CLI's
 bundled copy under `.agents/skills/tipar/`.
 
-## Try it
+## Set up a project
 
-Run `tipar init` in a Git repository. It creates a commented `tipar.toml`
-and preserves existing files. Add these entries:
-
-```toml
-[[requirements]]
-id = "billing-period"
-paths = ["src/billing/retries/**/*.ts"]
-description = "Keep the original invoice date on retries so the billing period stays the same."
-
-[[rules]]
-id = "no-current-time"
-paths = ["src/billing/retries/**/*.ts"]
-pattern = "Date.now()"
-fix = "Use invoice.issuedAt."
-```
+Run `tipar init` at the Git root. It creates a commented `tipar.toml`
+and preserves existing files. Add the [billing example](examples/billing.toml),
+then try:
 
 ```sh
 tipar context src/billing/retries/send.ts
 tipar check
 ```
 
-`context` shows the billing requirement even before `send.ts` exists.
-`check` flags calls to `Date.now()` and prints the fix. Whether the code
-uses the original invoice date still needs review.
+`context` works before the file exists. `check` catches a direct clock
+read. A reviewer still needs to confirm that retries use the original date.
 
-See the [booking platform example](skills/tipar/references/booking-platform.toml)
-for a project with web, mobile, and backend services.
+See the [booking platform configuration](skills/tipar/references/booking-platform.toml)
+for web, mobile, and backend services, or [Tipar's own configuration](tipar.toml)
+for a Rust CLI.
 
 ## Git scopes
 
@@ -122,11 +129,29 @@ to `rules`, `context`, or `check` for machine-readable output.
 
 Run `tipar help <command>` for syntax and examples.
 
+## Benchmarks
+
+Release build on an Apple M4 Max. Median of 10 runs, including Git and JSON
+output. External tools are excluded.
+
+| Workload | Median |
+| --- | ---: |
+| Check Tipar's eight staged Rust files for `.unwrap()` | 56.8 ms |
+| Select one of 1,000 generated requirements | 24.5 ms |
+| Check one staged file against 1,000 patterns, no matches | 39.5 ms |
+| Same workload, 1,000 matches and diagnostics | 455.8 ms |
+
+[Reproduce the measurements and see the full ranges](benchmarks/README.md).
+
 ## Contributing
 
-Run [Tipar's own checks](tipar.toml) with the local build:
+Run the project's checks with the local build:
 
 ```sh
 cargo build --release --locked
 target/release/tipar check --all
 ```
+
+## License
+
+[MIT](LICENSE)

@@ -4,6 +4,7 @@ description: >-
   Find project requirements and check changes with Tipar. Use in repositories
   with tipar.toml, when setting up Tipar, or when turning recurring mistakes
   into rules or requirements.
+license: MIT
 compatibility: Requires Git and Tipar CLI v0.4.0 or later on PATH.
 ---
 
