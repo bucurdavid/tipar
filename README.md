@@ -9,29 +9,23 @@ Turn recurring code review comments into checks your team and coding agents can 
 
 ![Tipar explains why retries must keep the original invoice date, catches Date.now(), and passes after the code uses invoice.issuedAt.](docs/demo.gif)
 
-Run `./examples/demo.sh` from this checkout to try the [billing example](examples/billing.toml)
-in a temporary Git repository.
-
 ## Install
 
-Tipar requires Git. From this checkout, use the [GitHub CLI](https://cli.github.com/)
-to install the [latest release](https://github.com/bucurdavid/tipar/releases/latest):
+Install [Tipar v0.4.0](https://github.com/bucurdavid/tipar/releases/tag/v0.4.0)
+on Apple Silicon, Linux x86-64, or Linux ARM64. You need Git and the
+[GitHub CLI](https://cli.github.com/) signed in with access to this repository.
+Run from any directory:
 
 ```sh
-./install.sh
+installer=$(gh release download v0.4.0 -R bucurdavid/tipar -p install.sh -O -) && sh -c "$installer"
 ```
 
-The installer selects a Linux (x86-64 or ARM64) or Apple Silicon archive
-and checks its SHA-256 digest. Add `~/.local/bin` to `PATH` or set
-`TIPAR_BIN_DIR` to install elsewhere. For offline installation, pass the
-directory containing the archive and `SHA256SUMS` to `./install.sh`.
+The installer downloads your platform's binary, verifies its SHA-256 digest,
+and installs `tipar` in `~/.local/bin`. Add that directory to `PATH` or set
+`TIPAR_BIN_DIR` before installing.
 
-If the release lacks a build for your platform, build from source with
-Rust 1.90+ and a C/C++ toolchain:
-
-```sh
-cargo install --path . --locked
-```
+For offline installation, download `install.sh`, `SHA256SUMS`, and your
+archive into one directory. Run `sh install.sh .` from there.
 
 ### Agent skill (optional)
 
@@ -145,12 +139,15 @@ output. External tools are excluded.
 
 ## Contributing
 
-Run the project's checks with the local build:
+From a checkout with Rust 1.90+ and a C/C++ toolchain:
 
 ```sh
 cargo build --release --locked
 target/release/tipar check --all
 ```
+
+Use `cargo install --path . --locked` to install your build, or run
+`./examples/demo.sh` with `tipar` on `PATH` to replay the billing example.
 
 ## License
 

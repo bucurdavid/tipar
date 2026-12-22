@@ -6,6 +6,7 @@ fail() { echo "tipar: $*" >&2; exit 1; }
 
 [ "$#" -le 1 ] || fail "usage: $0 [release-directory]"
 command -v git >/dev/null || fail "install Git first"
+tag=v0.4.0
 case "$(uname -s)/$(uname -m)" in
     Darwin/arm64)              target=aarch64-apple-darwin ;;
     Linux/aarch64|Linux/arm64) target=aarch64-unknown-linux-musl ;;
@@ -20,33 +21,31 @@ tmp=$(mktemp -d "$bin/.tipar.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
-assets=${1:-$(dirname "$0")}
-if [ "$#" -eq 0 ] && [ ! -f "$assets/SHA256SUMS" ]; then
+name="tipar-$tag-$target.tar.gz"
+if [ "$#" -eq 1 ]; then
+    assets=$1
+else
     command -v gh >/dev/null || fail "install the GitHub CLI or pass a release directory"
     assets=$tmp
-    gh release download --repo bucurdavid/tipar --dir "$assets" \
-        --pattern SHA256SUMS --pattern "tipar-v*-$target.tar.gz"
+    gh release download "$tag" --repo bucurdavid/tipar --dir "$assets" \
+        --pattern SHA256SUMS --pattern "$name"
 fi
 
-set -- "$assets"/tipar-v*-"$target".tar.gz
-[ "$#" -eq 1 ] && [ -f "$1" ] || fail "expected one $target archive in $assets"
-name=${1##*/}
+archive="$assets/$name"
+[ -f "$archive" ] || fail "missing $name in $assets"
 [ -f "$assets/SHA256SUMS" ] || fail "missing SHA256SUMS in $assets"
 expected=$(awk -v name="$name" '$2 == name {print $1}' "$assets/SHA256SUMS")
 if command -v sha256sum >/dev/null; then
-    actual=$(sha256sum < "$1")
+    actual=$(sha256sum < "$archive")
 else
-    actual=$(shasum -a 256 < "$1")
+    actual=$(shasum -a 256 < "$archive")
 fi
 [ "$expected" = "${actual%% *}" ] || fail "missing or incorrect SHA-256 for $name"
 
-tar -xzOf "$1" "${name%.tar.gz}/tipar" > "$tmp/tipar"
+tar -xzOf "$archive" "${name%.tar.gz}/tipar" > "$tmp/tipar"
 chmod 755 "$tmp/tipar"
 version=$("$tmp/tipar" --version)
-case "$version" in
-    "tipar "*) ;;
-    *) fail "unexpected executable in $name" ;;
-esac
+[ "$version" = "tipar ${tag#v}" ] || fail "unexpected version in $name: $version"
 mv -f "$tmp/tipar" "$bin/tipar"
 echo "Installed $version at $bin/tipar"
 case ":$PATH:" in
