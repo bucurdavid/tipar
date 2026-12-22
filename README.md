@@ -5,6 +5,8 @@ Tipar reads project conventions from `tipar.toml` at the Git root.
 - `tipar context <path>` shows requirements for a file, even before you create it.
 - `tipar check` runs rules on changed files and suggests fixes.
 
+![Tipar explains why retries must keep the original invoice date, catches Date.now(), and passes after the code uses invoice.issuedAt.](docs/demo.gif)
+
 ## Install
 
 [Tipar v0.4.0](https://github.com/bucurdavid/tipar/releases/tag/v0.4.0) supports
