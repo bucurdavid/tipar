@@ -1,12 +1,21 @@
 ---
 name: tipar
 description: >-
-  Find project requirements and check changes with Tipar. Use in repositories
-  with tipar.toml, when setting up Tipar, or when a correction reveals a
-  mistake others could repeat.
+  Look up the project decisions behind the files you are about to change and
+  check your changes against project rules. Use before planning, editing or
+  reviewing code in a repository with tipar.toml. Also use when the user
+  corrects your implementation, says agents keep making the same mistake, or
+  wants to enforce conventions, banned imports or architecture boundaries.
 license: MIT
 compatibility: Requires Git and Tipar CLI v0.4.0 or later on PATH.
 ---
+
+## Set up
+
+If `tipar` is missing, offer to install it from the
+[install instructions](https://github.com/bucurdavid/tipar#install).
+Get user approval first. If the repository has no `tipar.toml`, offer
+`tipar init`.
 
 ## Retrieve context
 

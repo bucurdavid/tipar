@@ -10,6 +10,19 @@ changes against project rules. Both live in `tipar.toml` at the Git root.
 
 ## Install
 
+### Agent skill
+
+With Node.js 22.20+:
+
+```sh
+npx skills add bucurdavid/tipar
+```
+
+The skill tells your agent when to use Tipar and offers to install the CLI.
+To add the skill to a repository without Node.js, run `tipar init --skill`.
+
+### CLI
+
 [Tipar v0.4.1](https://github.com/bucurdavid/tipar/releases/tag/v0.4.1) supports
 Apple Silicon and Linux (x86-64 and ARM64). Install Git and sign in with the
 [GitHub CLI](https://cli.github.com/), then run:
@@ -19,15 +32,6 @@ installer=$(gh release download v0.4.1 -R bucurdavid/tipar -p install.sh -O -) &
 ```
 
 Add `~/.local/bin` to `PATH` or set `TIPAR_BIN_DIR` before installing.
-
-### Agent skill
-
-Run `tipar init --skill` in a repository or install the [skill](skills/tipar/SKILL.md)
-globally with Node.js 22.20+:
-
-```sh
-npx skills add bucurdavid/tipar --skill tipar -g
-```
 
 ## Example
 
