@@ -6,7 +6,7 @@ fail() { echo "tipar: $*" >&2; exit 1; }
 
 [ "$#" -le 1 ] || fail "usage: $0 [release-directory]"
 command -v git >/dev/null || fail "install Git first"
-tag=v0.4.0
+tag=v0.4.1
 case "$(uname -s)/$(uname -m)" in
     Darwin/arm64)              target=aarch64-apple-darwin ;;
     Linux/aarch64|Linux/arm64) target=aarch64-unknown-linux-musl ;;

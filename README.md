@@ -1,6 +1,7 @@
 # Tipar
 
-Tipar reads project conventions from `tipar.toml` at the Git root.
+Tipar shows coding agents the decisions that apply to each file and checks
+changes against project rules. Both live in `tipar.toml` at the Git root.
 
 - `tipar context <path>` shows requirements for a file, even before you create it.
 - `tipar check` runs rules on changed files and suggests fixes.
@@ -9,12 +10,12 @@ Tipar reads project conventions from `tipar.toml` at the Git root.
 
 ## Install
 
-[Tipar v0.4.0](https://github.com/bucurdavid/tipar/releases/tag/v0.4.0) supports
+[Tipar v0.4.1](https://github.com/bucurdavid/tipar/releases/tag/v0.4.1) supports
 Apple Silicon and Linux (x86-64 and ARM64). Install Git and sign in with the
 [GitHub CLI](https://cli.github.com/), then run:
 
 ```sh
-installer=$(gh release download v0.4.0 -R bucurdavid/tipar -p install.sh -O -) && sh -c "$installer"
+installer=$(gh release download v0.4.1 -R bucurdavid/tipar -p install.sh -O -) && sh -c "$installer"
 ```
 
 Add `~/.local/bin` to `PATH` or set `TIPAR_BIN_DIR` before installing.
