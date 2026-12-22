@@ -1,9 +1,10 @@
 ---
 name: tipar
 description: >-
-  Use in repositories with tipar.toml, during Tipar setup, or when
-  defining conventions, preventing recurring mistakes, or writing
-  rules and requirements.
+  Find project requirements and check changes with Tipar. Use in repositories
+  with tipar.toml, when setting up Tipar, or when turning recurring mistakes
+  into rules or requirements.
+compatibility: Requires Git and Tipar CLI v0.4.0 or later on PATH.
 ---
 
 ## Retrieve context

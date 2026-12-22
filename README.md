@@ -1,271 +1,132 @@
 # Tipar
 
-Tipar shows project requirements for the paths you plan to edit.
-It checks code patterns and runs project commands on changed paths.
-By default, `tipar check` selects staged and unstaged changes plus untracked
-files that Git doesn't ignore.
+Keep project conventions in `tipar.toml` at the Git root.
 
-## Set up a project
+- `tipar context` shows **requirements** for the files you plan to edit.
+- `tipar check` runs **rules** on changed files and suggests fixes for violations.
 
-You need Git, Rust 1.90 or later, and a C/C++ toolchain to build Tipar.
-Run `cargo install --path . --locked` from the Tipar source directory.
-In your project, run `tipar init`. It creates a commented `tipar.toml` at the Git root with no active rules.
+## Install
 
-Rules can run arbitrary programs. Review the config, included files, and
-commands before you run checks or install a hook.
+Tipar requires Git. [Download the Apple Silicon build](https://github.com/bucurdavid/tipar/releases/latest)
+or build from this checkout with Rust 1.90+ and a C/C++ toolchain:
 
-Add rules to `tipar.toml`, then run `tipar check`:
-
-```toml
-[[rules]]
-id = "business-clock"
-paths = ["src/**/*.ts"]
-pattern = "Date.now()"
-fix = "Use businessNow() instead."
-
-[[rules]]
-id = "vet"
-paths = ["backend/**/*.go"]
-cwd = "backend"
-program = "go"
-args = ["vet", "{dirs}"]
-
-[[rules]]
-id = "lint"
-paths = ["web/**/*.{js,ts}"]
-exclude = ["web/generated/**"]
-program = "biome"
-args = ["check", "{files}"]
-timeout = 30
-fix = "Correct the reported lint and formatting errors."
-
-[[rules]]
-id = "types"
-paths = ["web/**/*.ts", "web/tsconfig.json"]
-cwd = "web"
-program = "tsc"
-args = ["--noEmit"]
-project = true
+```sh
+cargo install --path . --locked
 ```
 
-`tipar init --hook` installs a local pre-commit hook that runs `tipar check --staged`.
-Stage the config and make sure Git can find `tipar` on `PATH`.
+### Agent skill (optional)
 
-`tipar init --skill` installs the [agent skill](SKILL.md) and its
-[booking platform example](references/booking-platform.toml) under
-`.agents/skills/tipar/`. The example shows how to combine rules and requirements
-across clients and services. Installing it leaves your project's rules and
-requirements unchanged.
+After installing the CLI, add the [Tipar skill](skills/tipar/SKILL.md) to
+all projects with [skills.sh](https://skills.sh/docs/cli). You need Node.js
+22.20+ and access to this repository.
 
-Neither option replaces existing files. To update an installed skill, move
-the skill directory aside, run `tipar init --skill`, then reapply local changes.
-Run `tipar help <command>` for syntax and examples.
+```sh
+npx skills add bucurdavid/tipar --skill tipar -g
+```
 
-## Find applicable requirements
+For one project, run `tipar init --skill` instead. It installs the CLI's
+bundled copy under `.agents/skills/tipar/`.
 
-Use `[[requirements]]` for decisions that need judgment. Give each entry an
-`id`, `paths`, and a nonblank `description`. The description can span lines.
+## Try it
+
+Run `tipar init` in a Git repository. It creates a commented `tipar.toml`
+and preserves existing files. Add these entries:
 
 ```toml
 [[requirements]]
-id = "billing-time"
-paths = ["src/billing/**/*.ts"]
-exclude = ["src/billing/generated/**"]
-description = """
-Use the customer's time zone for billing dates.
-A UTC date can put a charge in the wrong billing period.
-"""
+id = "billing-period"
+paths = ["src/billing/retries/**/*.ts"]
+description = "Keep the original invoice date on retries so the billing period stays the same."
+
+[[rules]]
+id = "no-current-time"
+paths = ["src/billing/retries/**/*.ts"]
+pattern = "Date.now()"
+fix = "Use invoice.issuedAt."
 ```
-
-`paths` and optional `exclude` use the same root-relative globs as rules.
-Exclusions win. Use `paths = ["**/*"]` for project-wide guidance.
-
-Before you edit, pass the paths you plan to change:
 
 ```sh
-tipar context src/billing/invoice.ts
+tipar context src/billing/retries/send.ts
+tipar check
 ```
 
-Tipar prints the `id` and full description of each matching requirement.
-Paths start at the directory where you run Tipar, and Tipar reads them literally:
+`context` shows the billing requirement even before `send.ts` exists.
+`check` flags calls to `Date.now()` and prints the fix. Whether the code
+uses the original invoice date still needs review.
 
-- A file matches as itself, even if Git ignores it.
-- A missing path counts as a planned file. If it ends in a slash, Tipar
-  reports an error. Pass the planned file paths instead.
-- A directory, including `.`, stands for its tracked and nonignored untracked files.
-  If it has none, or is a submodule, Tipar reports an error. Pass file paths instead.
+See the [booking platform example](skills/tipar/references/booking-platform.toml)
+for a project with web, mobile, and backend services.
 
-Tipar rejects empty and absolute paths, `..` and `.git` components, and paths
-through or to symlinks.
+## Git scopes
 
-Without paths or a scope option, Tipar uses current changes, including deletions
-and both sides of renames. Instead of paths, you can choose one scope:
+`tipar context` and `tipar check` default to staged, unstaged, and untracked
+changes. Both skip untracked files that Git ignores.
 
-- `--staged` reads changed paths, config, and includes from the Git index.
-- `--base <ref>` selects committed changes since the merge base with `<ref>`
-  and reads the config and includes from `HEAD`.
-- `--all` lists every requirement, even if no files match.
+| Option | Selection | Config and files |
+| --- | --- | --- |
+| `--staged` | Staged changes | Git index |
+| `--base main` | Committed changes since the merge base with `main` | `HEAD` |
+| `--all` | Every requirement (`context`) or every file (`check`) | Working tree |
 
-`tipar context --json` returns `{scope, requirements}`, or `{error}` on failure.
-The exit code is `0` whether or not a requirement matches, and `2` on error.
+`tipar context` also accepts paths relative to your current directory.
+For new or empty directories, pass the filenames you plan to create.
 
-`tipar context` runs no project commands and doesn't validate rules.
-`tipar check` and `tipar rules` ignore requirements, even malformed ones.
-All three commands reject invalid TOML, invalid includes, and unknown
-top-level names.
+Use `tipar check --dry-run` to preview any scope without running checks.
+To check each commit, stage `tipar.toml` and run `tipar init --hook`.
+The hook runs `tipar check --staged` and needs `tipar` on `PATH`.
 
 ## Configure rules
 
-Give each rule a unique `id` and a list of `paths`. Globs start at the Git root.
-`*` matches within a directory. `**` spans directories. An optional `fix` gives
-advice on failure. Tipar never applies it.
+Give each rule or requirement a unique `id` and root-relative `paths`.
+`exclude` wins over `paths`. Use `["**/*"]` for the whole repository.
+To share entries, put `include = ["rules/shared.toml"]` before the first
+table. Includes cannot nest.
 
-Every rule can set `exclude` with the same root-relative globs as `paths`.
-In every scope, `exclude` takes precedence over `paths`.
-
-Use `pattern` to match syntax in existing files. The example catches calls to
-`Date.now()`, not comments or strings. Tipar embeds ast-grep, so you need no
-separate install. The library selects a grammar by file extension. Unsupported
-files and invalid patterns fail the check. Findings include the file, line, and column.
-
-Use `program` instead of `pattern` to run a command once per matching rule.
-Set `cwd` relative to the root or omit it to run at the root.
-Have scripts use the paths Tipar passes in `args`. Don't ask Git for changes
-again. A temporary checkout has no `.git`, so a script can silently skip files.
-Combine paths if two rules use the same command, arguments, and working directory.
-
-Only command rules accept `timeout`. Set it to a positive integer in seconds.
-The default is 60 seconds. Commands require Unix process groups. On timeout,
-Tipar stops the group, reports the rule, and exits with code `2`.
-Ctrl-C stops the running command's process group and cleans up the temporary checkout.
-
-Tipar passes arguments literally without a shell. Two whole arguments have special meanings:
-
-- `{files}` passes each matching file as a separate argument, such as `./src/a b.ts`.
-- `{dirs}` passes each distinct direct parent directory, such as `.` or `./src`.
-
-Both lists are sorted and relative to `cwd`. Matched paths must be under `cwd`
-when you use either argument. `{files}` skips deletions, even alongside `{dirs}`.
-With `{dirs}` alone, a deletion counts only if another matching file remains
-directly in that directory in the selected snapshot. Excluded files don't count.
-If only deletions match, Tipar skips `pattern`, `kind = "forbid"`, and `{files}` rules.
-A rename counts as a deletion and an addition.
-
-Set `project = true` only if the command should check the whole project.
-Omit both path arguments. Any matching change, including a deletion, triggers one run.
-Tipar passes only the arguments you specify. You can omit `args` in this mode.
-
-Use `kind = "forbid"` to report matching paths without a command.
-
-To share rules or requirements, put `include = ["rules/shared.toml"]` at
-the top of `tipar.toml`. Tipar reads the main file first, then local files
-in the order listed. Included files cannot include other files.
-
-### Migrate existing rules
-
-Existing v0.3 configurations work unchanged in v0.4.
-
-When upgrading from v0.2, update commands that lack a whole `{files}` or `{dirs}`
-argument. Add one or both if the tool accepts paths. Otherwise, set
-`project = true` if the command should run project-wide. Pass a flag and
-its input separately, as in `args = ["--input", "{files}"]`. Tipar rejects
-`{files}` or `{dirs}` anywhere inside a larger argument, even with `project = true`.
-It also rejects commands that declare both modes or neither, even when no paths match.
-Run `tipar rules` to validate the rules.
-
-Both `kind = "ast"` and `kind = "command"` still work. Replace the removed
-`eslint`, `tsc`, and `go-vet` kinds with commands for installed tools.
-
-If you already use `sgconfig.yml` and have `ast-grep` installed, run your
-existing YAML rules with a command:
+- `pattern` matches syntax using embedded ast-grep.
+- `kind = "forbid"` flags matching paths.
+- `program` runs a tool once per matching rule.
 
 ```toml
 [[rules]]
-id = "syntax"
-paths = ["src/**/*.ts"]
-program = "ast-grep"
-args = ["scan", "{files}"]
+id = "lint"
+paths = ["web/**/*.{ts,tsx}"]
+exclude = ["web/generated/**"]
+program = "biome"
+args = ["check", "{files}"]
 ```
 
-To block a commit, set the severity in the ast-grep YAML rule:
+`paths` determines when the command runs. Choose what it receives:
 
-```yaml
-severity: error
-```
+- `{files}` passes each matching file as a separate argument.
+- `{dirs}` passes each distinct parent directory once.
+- `project = true` runs a project-wide check without either placeholder.
 
-Warnings alone do not block a commit.
+Use placeholders as whole arguments. Paths are relative to `cwd`, which
+defaults to the Git root. `timeout` defaults to 60 seconds.
 
-## Run checks
+For `--staged` and `--base`, Tipar may use a temporary checkout without
+`.git`. Use the supplied paths. Asking Git for changes again can silently
+skip files. List required ignored directories in `dependencies`, for
+example `dependencies = ["node_modules"]`.
 
-`tipar rules [--json]` lists the configured rules. To change the scope of
-`tipar check`, choose at most one option:
+Review commands before running them. Tipar does not sandbox commands or
+undo their changes.
 
-- `--all` selects all present tracked files and nonignored untracked files.
-- `--staged` selects staged changes and reads the config, includes, and inputs
-  from the Git index. Staged commands reject `assume-unchanged` and `skip-worktree` entries.
-- `--base <ref>` selects changes committed on `HEAD` since its merge base
-  with `<ref>`. It reads the config, includes, and inputs from `HEAD` only.
-  The ref and history must exist locally. Tipar never fetches.
+## Results
 
-In any scope, `--dry-run` lists every rule in configuration order, including
-skips, selected paths, commands, and working directories. It doesn't prepare
-a checkout or run checks.
+`tipar rules` lists and validates the working tree's rules. Add `--json`
+to `rules`, `context`, or `check` for machine-readable output.
 
-### Read results
+`tipar check` exits with `0` on success or no matches, `1` on violations,
+`2` on configuration or execution errors, and `130` on interruption.
 
-Tipar prints failures and errors as they occur, with fixes when available.
-It groups passes and routine skips into counts and explains other skips
-individually. If Tipar can't use a rule's `cwd` or prepare its dependencies,
-it reports an error for that rule and continues with independent checks.
+Run `tipar help <command>` for syntax and examples.
 
-`tipar check --json` returns `{scope, dry_run, jobs, results, diagnostics}`.
-Configuration and other global errors return `{error}`. Each rule has one
-entry in `results`, in configuration order, with `id`, `selected`, and `status`:
+## Contributing
 
-- `passed`: the built-in check found nothing or the command exited with zero.
-- `failed`: a path or pattern matched, or a command exited unsuccessfully.
-- `error`: setup, execution, or workspace verification failed.
-- `skipped`: the rule did not run. Read `reason` for why.
-- `planned`: the preview selected the rule without running it.
-
-`selected` counts triggering paths. A command can ignore its arguments and
-still exit with zero. `jobs` lists selected rules even if execution stopped.
-Project-wide jobs have `invocation.project = true`. Match diagnostics to
-results by `id` for messages, locations, and `fix` guidance.
-
-### Commands with `--staged` or `--base`
-
-If the working tree is clean and matches the selected snapshot, Tipar runs
-commands there. Otherwise, it creates one temporary checkout of the index
-or `HEAD` for all commands. Tipar never stashes or edits your working tree.
-The checkout has no `.git`. Tipar disables Git filters, so large-file pointers
-stay pointers. Dangling symlinks and links outside the checkout stop the check.
-
-Tipar omits untracked files. If `program` names an ignored executable like
-`./node_modules/.bin/eslint`, Tipar links just that executable. If the config
-also imports packages, add `dependencies = ["node_modules"]` to the command
-rule. List only ignored directories relative to the repository root. These
-links expose live files to all commands in the temporary checkout.
-
-Run only trusted, read-only commands. Tipar checks tracked inputs after each
-command but does not sandbox commands or undo their changes.
-
-### Exit codes
-
-Tipar reports failed commands' stdout and stderr without parsing them.
-Tipar exits with `130` when interrupted during a command.
-Exit code `2` means a global error or any rule with status `error`.
-Otherwise, any `failed` result gives `1`. All other outcomes give `0`,
-including successful previews, no matches, and no configured rules.
-
-## Contribute to Tipar
-
-Run this repository's [checks](tipar.toml) without installing Tipar. Version 0.3.0
-rejects this config because it contains `[[requirements]]`:
+Run [Tipar's own checks](tipar.toml) with the local build:
 
 ```sh
 cargo build --release --locked
-target/release/tipar context src/main.rs
-target/release/tipar check
 target/release/tipar check --all
 ```

@@ -141,17 +141,7 @@ fn init_installs_only_requested_files_and_preserves_edits() {
     let init = ["init", "--hook", "--skill"];
     repo.tipar(&init, 0);
     assert_eq!(repo.read("tipar.toml"), "# custom rules\n");
-    assert!(repo.read(skill).contains("tipar"));
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("SKILL.md");
-    assert_eq!(repo.read(skill), fs::read_to_string(source).unwrap());
-    assert!(
-        repo.read(skill)
-            .contains("](references/booking-platform.toml)")
-    );
-    assert_eq!(
-        repo.read(example),
-        include_str!("../references/booking-platform.toml")
-    );
+    assert!(repo.read(skill).contains("name: tipar"));
     assert!(ids(&repo.context(&["--all"], 0)).is_empty());
     assert_eq!(repo.tipar(&["rules"], 0), "");
     assert!(repo.read(hook).contains("--staged"));
@@ -163,6 +153,29 @@ fn init_installs_only_requested_files_and_preserves_edits() {
     assert_eq!(repo.read(hook), "# custom hook\n");
     assert_eq!(repo.read(skill), "Custom skill\n");
     assert_eq!(repo.read(example), "# custom example\n");
+}
+
+#[test]
+fn bundled_skill_matches_the_skills_sh_directory() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(
+        !root.join("SKILL.md").exists(),
+        "a root SKILL.md makes skills.sh install the entire repository"
+    );
+
+    let repo = Repo::new();
+    repo.tipar(&["init", "--skill"], 0);
+    let source = root.join("skills/tipar");
+    for file in ["SKILL.md", "references/booking-platform.toml"] {
+        assert_eq!(
+            repo.read(&format!(".agents/skills/tipar/{file}")),
+            fs::read_to_string(source.join(file)).unwrap()
+        );
+    }
+    assert!(
+        repo.read(".agents/skills/tipar/SKILL.md")
+            .contains("](references/booking-platform.toml)")
+    );
 }
 
 #[cfg(unix)]

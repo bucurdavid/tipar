@@ -62,7 +62,7 @@ Avoid repeating expensive operations per rule.
 
 [[requirements]]
 id = "separation-of-responsibilities"
-paths = ["src/**", "SKILL.md"]
+paths = ["src/**", "skills/tipar/SKILL.md"]
 description = """
 The CLI retrieves context and runs deterministic checks. The agent interprets requirements and exercises judgment.
 Only `tipar context` displays requirements.

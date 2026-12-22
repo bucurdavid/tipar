@@ -8,9 +8,12 @@ const HOOK: &str = ".git/hooks/pre-commit";
 const SKILL_FILES: [(&str, &str); 2] = [
     (
         ".agents/skills/tipar/references/booking-platform.toml",
-        include_str!("../references/booking-platform.toml"),
+        include_str!("../skills/tipar/references/booking-platform.toml"),
     ),
-    (".agents/skills/tipar/SKILL.md", include_str!("../SKILL.md")),
+    (
+        ".agents/skills/tipar/SKILL.md",
+        include_str!("../skills/tipar/SKILL.md"),
+    ),
 ];
 
 fn regular_file(path: &str) -> Result<bool> {
